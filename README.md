@@ -1,5 +1,7 @@
 # Learned Drone Dynamics
 
+[![CI](https://github.com/haamidr/learned-drone-dynamics/actions/workflows/ci.yml/badge.svg)](https://github.com/haamidr/learned-drone-dynamics/actions/workflows/ci.yml)
+
 Learn the dynamics of a planar (2D) quadrotor with a neural network, and measure how
 well it predicts one step ahead and over multi-step rollouts.
 
@@ -210,6 +212,78 @@ original (0.94 vs 0.11 cm at 1 s), because it learned from only 8 noisy flights.
 `--model-dir models/current` replaces the served model on promotion. To restore the nominal
 one: `python -m src.export_model W0-nominal`.
 
+## Live monitoring of API traffic
+
+`src.drift` simulates its own flights. The same loop also runs on real `/predict` traffic:
+
+```bash
+python -m src.live_demo        # API + retrainer + 150 drifting flights, then stops (~3 min)
+```
+
+or the three parts separately, in three terminals:
+
+```bash
+# 1. API with monitoring and a traffic log (MODEL_DIR is replaced on promotion: use a copy)
+cp -r models/current models/live
+TRAFFIC_LOG=data/traffic.jsonl MODEL_DIR=models/live uvicorn src.api:app --port 8000
+# 2. retrainer: watches /monitor, retrains from the traffic log, calls /reload
+python -m src.autoretrain --url http://127.0.0.1:8000 --log data/traffic.jsonl --model-dir models/live
+# 3. drones using the API (same drift schedule as src.drift)
+python -m src.traffic --url http://127.0.0.1:8000 --flights 150
+```
+
+How the API scores predictions it cannot check at the time: a drone calls `/predict` every
+control step, so if it sends a `flight_id`, its next request carries the observed state the
+previous prediction was about. The API scores each prediction one step late (same score as
+`src.drift`), averages blocks of 100 steps, calibrates a threshold on the first 20 blocks
+(or reads `drift_threshold` from the model's `meta.json`), and raises an alarm after 3
+blocks in a row above it. Requests without a `flight_id` are served but not monitored.
+
+| Endpoint | |
+|---|---|
+| `GET /monitor` | status (`calibrating` / `ok` / `drift`), threshold, alarms, recent block scores |
+| `GET /metrics` | Prometheus format: predictions, latency histogram, drift score, threshold, alarm flag, model |
+
+Monitoring settings are environment variables (`TRAFFIC_LOG`, `MONITOR_BLOCK`,
+`MONITOR_REF_BLOCKS`, `MONITOR_K_STD`, `MONITOR_PATIENCE`; see `src/api.py`). In Docker,
+mount the whole models folder, not the model folder itself, because promotion replaces the
+folder:
+
+```bash
+docker run -p 8000:8000 -v "$PWD/models:/app/models" -v "$PWD/data:/app/data"   -e MODEL_DIR=/app/models/live -e TRAFFIC_LOG=/app/data/traffic.jsonl drone-dynamics-api
+```
+
+The retrainer (`src.autoretrain`) does what `src.drift` does on an alarm (switch to a stored
+model from the pool in `models/live-pool/` if one fits, otherwise collect 10 blocks, fine-tune,
+promote only if better on 2 held-out flights), logs each retrain to MLflow as
+`live-retrain-<time>`, and writes the threshold into the promoted model's `meta.json`.
+
+Result of `python -m src.live_demo` (150 flights, 15,150 predictions, ~2 min;
+plot in `data/live_monitor.png`):
+
+| flight | what happened |
+|---|---|
+| 0-19 | API calibrates: threshold 0.0166 (nominal scores ~0.012) |
+| 37 | alarm (drift began at 30); no stored model fits, collect 10 flights |
+| 68 | first retrain promoted and reloaded; score 0.18 -> 0.07, still above the threshold because the physics kept drifting while it collected and trained |
+| 71 | second alarm; collect again |
+| 94 | second retrain (drift finished at 80) promoted: back under the threshold (~0.014) |
+| 117 | conditions back to nominal at 115, alarm at 117; the original model fits, switched back at once with no retraining |
+
+The API never stopped answering: retraining runs in its own process and `/reload` swaps the
+model between requests.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push and pull request:
+
+1. **Unit tests**: `pytest` with CPU-only torch.
+2. **Docker**: trains a small model (`configs/ci.json`, ~1 min), builds the image, starts the
+   container and checks the running service: `src.check_api` (predictions match the
+   simulator, bad input is rejected), then 45 flights of `src.traffic` against it, which must
+   calibrate the monitor and raise a drift alarm once the physics change. The monitor plot
+   is uploaded as a build artifact.
+
 ## Layout
 
 | Path | Purpose |
@@ -226,8 +300,13 @@ one: `python -m src.export_model W0-nominal`.
 | `src/experiments.py`, `configs/experiments/` | every experiment, reproducible over seeds |
 | `results/experiments.md` | multi-seed results table |
 | `src/export_model.py` | copy a model from MLflow into a plain folder for serving |
-| `src/api.py` | FastAPI `/predict`, `/health`, `/reload` |
+| `src/api.py` | FastAPI `/predict`, `/health`, `/reload`, `/monitor`, `/metrics` |
 | `src/check_api.py` | check a running API against the simulator |
 | `src/drift.py` | drift stream, detection, automatic retraining and promotion |
+| `src/monitor.py` | live drift monitor and Prometheus metrics used by the API |
+| `src/traffic.py` | simulated drones calling the API, with drifting physics |
+| `src/autoretrain.py` | watch the API's monitor, retrain from logged traffic, reload |
+| `src/live_demo.py` | run API + retrainer + traffic together |
+| `.github/workflows/ci.yml`, `configs/ci.json` | CI: tests, image build, checks on the running container |
 | `Dockerfile`, `requirements-api.txt` | API container |
-| `tests/` | simulator, model, training, API and drift tests |
+| `tests/` | simulator, model, training, API, drift and live-monitor tests |
