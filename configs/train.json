@@ -5,5 +5,8 @@
   "epochs": 30,
   "batch_size": 256,
   "val_frac": 0.1,
-  "seed": 0
+  "seed": 0,
+  "use_trajectories": true,
+  "multistep_horizon": 10,
+  "multistep_weight": 0.01
 }

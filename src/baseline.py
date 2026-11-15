@@ -18,7 +18,9 @@ def main():
 
     with open(args.config) as f:
         cfg = json.load(f)
-    (Xtr, Utr, Ytr), (Xva, Uva, Yva) = load_data(args.data, cfg["val_frac"], cfg["seed"])
+    (Xtr, Utr, Ytr), (Xva, Uva, Yva), _ = load_data(
+        args.data, cfg["val_frac"], cfg["seed"], cfg.get("use_trajectories", True)
+    )
     model = LinearDynamics().fit(Xtr, Utr, Ytr)
 
     mlflow.set_experiment(EXPERIMENT)
