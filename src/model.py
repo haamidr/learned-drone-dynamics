@@ -47,3 +47,28 @@ class DynamicsMLP(nn.Module):
     def forward(self, states, thrusts):
         """Predicted next state in physical units."""
         return states + self.out_norm.denormalize(self.forward_normalized(states, thrusts))
+
+
+class LinearDynamics(nn.Module):
+    """Baseline: x_next = x + W [x, u, 1], fit in closed form by least squares.
+
+    Same interface as DynamicsMLP, so the same evaluation code works for both.
+    """
+
+    def __init__(self, state_dim=6, input_dim=2):
+        super().__init__()
+        self.register_buffer("W", torch.zeros(state_dim + input_dim + 1, state_dim))
+
+    @staticmethod
+    def _features(states, thrusts):
+        ones = torch.ones(states.shape[0], 1, dtype=states.dtype)
+        return torch.cat([states, thrusts, ones], dim=-1)
+
+    def fit(self, states, thrusts, next_states):
+        A = self._features(states, thrusts).double()
+        B = (next_states - states).double()
+        self.W.copy_(torch.linalg.lstsq(A, B).solution.float())
+        return self
+
+    def forward(self, states, thrusts):
+        return states + self._features(states, thrusts) @ self.W
