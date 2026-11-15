@@ -31,7 +31,7 @@ def main():
         mlflow.log_params({"data": args.data, "model": "mlp-finetuned", "base_run": args.base_run,
                            "n_train": len(train[0])})
         fit(model, train, val, traj, cfg)
-        log_evaluation(model, *val)
+        log_evaluation(model, val)
         save_model(model, cfg)
 
 

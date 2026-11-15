@@ -25,7 +25,7 @@ def main():
     mlflow.set_experiment(EXPERIMENT)
     with mlflow.start_run(run_name=args.run_name):
         mlflow.log_params({"data": args.data, "model": "linear", "seed": cfg["seed"]})
-        results = log_evaluation(model, *val)
+        results = log_evaluation(model, val)
         print(f"one-step val MSE: {results['val_one_step_mse']:.3e}")
 
 
