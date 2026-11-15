@@ -1,0 +1,13 @@
+{
+  "hidden_size": 128,
+  "num_layers": 3,
+  "learning_rate": 0.001,
+  "epochs": 30,
+  "batch_size": 256,
+  "val_frac": 0.1,
+  "seed": 0,
+  "use_trajectories": true,
+  "multistep_horizon": 10,
+  "multistep_weight": 0.01,
+  "use_wind_input": true
+}

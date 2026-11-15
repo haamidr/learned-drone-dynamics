@@ -14,6 +14,12 @@ from src.model import build_model
 EXPERIMENT = "learned-drone-dynamics"
 
 
+def data_fingerprint(path):
+    """Short SHA-256 of a data file, logged with every run so results trace to exact data."""
+    import hashlib
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:12]
+
+
 def set_seed(seed):
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -232,10 +238,13 @@ def main():
     parser.add_argument("--config", default="configs/train.json")
     parser.add_argument("--data", default="data/nominal.npz")
     parser.add_argument("--run-name", default=None, help="label shown in the MLflow UI")
+    parser.add_argument("--seed", type=int, default=None, help="override the config's seed")
     args = parser.parse_args()
 
     with open(args.config) as f:
         cfg = json.load(f)
+    if args.seed is not None:
+        cfg["seed"] = args.seed
     set_seed(cfg["seed"])
 
     model = build_model(cfg)
@@ -246,7 +255,8 @@ def main():
         model.fit_normalizers(*traj[:2])
         with mlflow.start_run(run_name=args.run_name):
             mlflow.log_params(cfg)
-            mlflow.log_params({"data": args.data, "model": "mlp-history",
+            mlflow.log_params({"data": args.data, "data_sha256": data_fingerprint(args.data),
+                               "model": "mlp-history",
                                "n_train": traj[1].shape[0] * traj[1].shape[1]})
             fit_history(model, traj, traj_val, cfg)
             log_evaluation(model)
@@ -257,7 +267,8 @@ def main():
     model.fit_normalizers(train[0], train[1], train[2], train[3])
     with mlflow.start_run(run_name=args.run_name):
         mlflow.log_params(cfg)
-        mlflow.log_params({"data": args.data, "model": "mlp", "n_train": len(train[0])})
+        mlflow.log_params({"data": args.data, "data_sha256": data_fingerprint(args.data),
+                           "model": "mlp", "n_train": len(train[0])})
         fit(model, train, val, traj, cfg)
         log_evaluation(model, val)
         save_model(model, cfg)

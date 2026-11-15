@@ -170,6 +170,8 @@ class HistoryDynamics(nn.Module):
 
 def build_model(cfg):
     """Build an untrained model from a training config dict (as saved in model/config.json)."""
+    if cfg.get("model_type") == "linear":
+        return LinearDynamics()
     if cfg.get("history_len", 0) > 0:
         return HistoryDynamics(history_len=cfg["history_len"], latent_dim=cfg["latent_dim"],
                                hidden_size=cfg["hidden_size"], num_layers=cfg["num_layers"])

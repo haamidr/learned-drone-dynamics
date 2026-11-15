@@ -98,6 +98,30 @@ all start predicting from the same states):
 python -m src.compare W0-nominal W2b-wind-input-1k H1-history --warmup 10
 ```
 
+## Reproducing all experiments
+
+Every experiment is defined in `src/experiments.py` with its config in `configs/experiments/`.
+Datasets are regenerated from fixed seeds, so they are identical on any machine, and every
+MLflow run records a fingerprint of its data file (`data_sha256`).
+
+```bash
+python -m src.experiments list
+python -m src.experiments run all --seeds 0 1 2      # ~1 h on a laptop CPU; skips finished runs
+python -m src.experiments summary --seeds 0 1 2      # writes results/experiments.md
+```
+
+Results over 3 seeds are in [results/experiments.md](results/experiments.md). Main findings
+(position error at 1 s, mean ± std):
+
+- Wind breaks the nominal model in proportion to the force: 50 cm at 0.5 N, 100 cm at 1 N.
+- Training on mixed wind without telling the model the wind does not help (33 cm at 0.5 N)
+  and hurts with no wind (9.3 cm vs 0.11 cm).
+- Giving the true wind as input (0.14-0.16 cm) and inferring it from the last 10 steps
+  (0.16-0.28 cm) both fix it. The two are statistically tied: their seed ranges overlap at
+  every wind and horizon. The history model needs no wind sensor.
+- Fine-tuning on 20 windy flights beats training from scratch on them by about 9x at 1 s
+  (0.12 vs 1.12 cm) and 11x at 2.5 s (2.5 vs 28.8 cm), consistently across seeds.
+
 ## Serving: `/predict` API
 
 Export a trained model from MLflow into a plain folder, then serve it:
@@ -199,6 +223,8 @@ one: `python -m src.export_model W0-nominal`.
 | `src/baseline.py` | linear baseline run |
 | `src/finetune.py` | fine-tune a saved model on new data |
 | `src/compare.py` | evaluate saved models side by side on identical test flights |
+| `src/experiments.py`, `configs/experiments/` | every experiment, reproducible over seeds |
+| `results/experiments.md` | multi-seed results table |
 | `src/export_model.py` | copy a model from MLflow into a plain folder for serving |
 | `src/api.py` | FastAPI `/predict`, `/health`, `/reload` |
 | `src/check_api.py` | check a running API against the simulator |

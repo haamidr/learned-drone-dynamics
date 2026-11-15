@@ -1,0 +1,187 @@
+"""Every experiment in this project, reproducible from the repo, over several seeds.
+
+    python -m src.experiments list                       # what exists
+    python -m src.experiments run all --seeds 0 1 2      # generate data + train (skips finished runs)
+    python -m src.experiments run history --seeds 0 1 2  # just one experiment
+    python -m src.experiments summary --seeds 0 1 2      # evaluate + table -> results/experiments.md
+
+Datasets are generated with fixed seeds, so they are identical on every machine; the run
+seed changes the train/val split, weight init and batch order. Runs are named
+"<experiment>-s<seed>" in MLflow. All runs are evaluated on the same test flights (10-step
+warmup, so history models can observe; others ignore it) and summarised as mean +- std
+over seeds.
+"""
+import argparse
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+
+import mlflow
+import numpy as np
+
+from src.evaluate import rollout, rollout_metrics
+from src.simulator import DT
+from src.train import EXPERIMENT, load_model
+
+DATASETS = {
+    "nominal":        ("data/nominal.npz", []),
+    "wind_mixed":     ("data/wind_mixed.npz", ["--wind-max", "1.0", "0.0"]),
+    "wind_mixed_1k":  ("data/wind_mixed_1k.npz", ["--n-traj", "1000", "--wind-max", "1.0", "0.0"]),
+    "wind_0.5_small": ("data/wind_0.5_small.npz",
+                       ["--n", "0", "--n-traj", "20", "--wind", "0.5", "0.0", "--seed", "7"]),
+}
+
+# name: (kind, data, config or base experiment, description)
+EXPERIMENTS = {
+    "nominal":       ("train", "nominal", "configs/experiments/nominal.json",
+                      "no wind in training data"),
+    "linear":        ("baseline", "nominal", "configs/experiments/nominal.json",
+                      "least-squares linear model, nominal data"),
+    "mixed-wind":    ("train", "wind_mixed", "configs/experiments/nominal.json",
+                      "random wind in data, model not told the wind"),
+    "wind-input":    ("train", "wind_mixed_1k", "configs/experiments/wind_input.json",
+                      "random wind in data, true wind given as input"),
+    "history":       ("train", "wind_mixed_1k", "configs/experiments/history.json",
+                      "random wind in data, wind inferred from last 10 steps"),
+    "finetune-0.5N": ("finetune", "wind_0.5_small", "nominal",
+                      "nominal model fine-tuned on 20 flights at 0.5 N"),
+    "scratch-0.5N":  ("train", "wind_0.5_small", "configs/experiments/scratch_small.json",
+                      "trained from scratch on the same 20 flights"),
+}
+
+WINDS = (0.0, 0.5, 1.0)
+HORIZONS = (20, 50)
+WARMUP = 10
+
+
+def run_name(exp, seed):
+    return f"{exp}-s{seed}"
+
+
+def find_run(name):
+    """Latest finished run with this name, or None."""
+    runs = mlflow.search_runs(experiment_names=[EXPERIMENT],
+                              filter_string=f"tags.mlflow.runName = '{name}' and attributes.status = 'FINISHED'",
+                              order_by=["start_time DESC"])
+    return runs.run_id.iloc[0] if len(runs) else None
+
+
+def ensure_data(key):
+    path, args = DATASETS[key]
+    if not Path(path).exists():
+        print(f"generating {path}")
+        subprocess.run([sys.executable, "-m", "src.generate_data", *args, "--out", path], check=True)
+    return path
+
+
+def run_one(exp, seed):
+    name = run_name(exp, seed)
+    if find_run(name):
+        print(f"skip {name} (already finished)")
+        return
+    kind, data_key, cfg, _ = EXPERIMENTS[exp]
+    data = ensure_data(data_key)
+    py = [sys.executable, "-m"]
+    if kind == "train":
+        cmd = py + ["src.train", "--config", cfg, "--data", data, "--seed", str(seed)]
+    elif kind == "baseline":
+        cmd = py + ["src.baseline", "--config", cfg, "--data", data, "--seed", str(seed)]
+    elif kind == "finetune":
+        run_one(cfg, seed)  # the base experiment, same seed
+        base = find_run(run_name(cfg, seed))
+        cmd = py + ["src.finetune", "--base-run", base, "--data", data, "--seed", str(seed),
+                    "--epochs", "200", "--lr", "1e-4"]
+    print(f"run  {name}: {' '.join(cmd[2:])}", flush=True)
+    subprocess.run(cmd + ["--run-name", name], check=True,
+                   stdout=subprocess.DEVNULL if not VERBOSE else None)
+
+
+def evaluate_run(run_id):
+    """Position error (m) at each wind and horizon on the shared test flights."""
+    model, _ = load_model(run_id)
+    out = {}
+    for w in WINDS:
+        pos, _ = rollout_metrics(*rollout(model, wind=(w, 0.0), warmup=WARMUP))
+        for h in HORIZONS:
+            out[(w, h)] = float(pos[h])
+    return out
+
+
+def fmt(vals):
+    vals = np.asarray(vals) * 100  # cm
+    if len(vals) == 1:
+        return f"{vals[0]:.2f}"
+    return f"{vals.mean():.2f} ± {vals.std(ddof=1):.2f}"
+
+
+def summary(exps, seeds, out_path):
+    cols = [(w, h) for w in WINDS for h in HORIZONS]
+    lines = [
+        f"# Experiment results ({date.today().isoformat()})",
+        "",
+        f"Position error in **cm**, mean ± std over seeds {list(seeds)} (n = runs found).",
+        f"Same 50 test flights for every model, {WARMUP}-step warmup. Columns: true sideways",
+        "wind / prediction horizon. Regenerate with `python -m src.experiments summary`.",
+        "",
+        "| experiment | n | " + " | ".join(f"{w:g} N @ {h * DT:g} s" for w, h in cols) + " |",
+        "|---|---|" + "---|" * len(cols),
+    ]
+    per_seed = {}
+    for exp in exps:
+        results = []
+        for s in seeds:
+            rid = find_run(run_name(exp, s))
+            if rid:
+                print(f"evaluating {run_name(exp, s)}", flush=True)
+                results.append(evaluate_run(rid))
+        if not results:
+            continue
+        per_seed[exp] = results
+        cells = [fmt([r[c] for r in results]) for c in cols]
+        lines.append(f"| {exp} | {len(results)} | " + " | ".join(cells) + " |")
+    lines += ["", "Per-seed values (cm), for checking how much single runs vary:", ""]
+    for exp, results in per_seed.items():
+        vals = "; ".join(f"{w:g} N @ {h * DT:g} s: " + ", ".join(f"{r[(w, h)] * 100:.2f}" for r in results)
+                         for w, h in cols)
+        lines.append(f"- **{exp}**: {vals}")
+    lines += ["", "Experiments:", ""] + [f"- **{e}**: {EXPERIMENTS[e][3]}" for e in per_seed]
+    text = "\n".join(lines) + "\n"
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(out_path).write_text(text, encoding="utf-8")
+    print("\n" + text)
+
+
+VERBOSE = False
+
+
+def main():
+    global VERBOSE
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("action", choices=["list", "run", "summary"])
+    p.add_argument("experiments", nargs="*", default=["all"])
+    p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
+    p.add_argument("--out", default="results/experiments.md")
+    p.add_argument("--verbose", action="store_true", help="show training output")
+    args = p.parse_args()
+    VERBOSE = args.verbose
+    mlflow.set_experiment(EXPERIMENT)
+
+    exps = list(EXPERIMENTS) if args.experiments in ([], ["all"]) else args.experiments
+    unknown = set(exps) - set(EXPERIMENTS)
+    if unknown:
+        p.error(f"unknown experiments {sorted(unknown)}; choose from {list(EXPERIMENTS)}")
+
+    if args.action == "list":
+        for e, (kind, data, cfg, desc) in EXPERIMENTS.items():
+            print(f"{e:14s} {kind:9s} data={data:15s} {desc}")
+    elif args.action == "run":
+        for s in args.seeds:
+            for e in exps:
+                run_one(e, s)
+    else:
+        summary(exps, args.seeds, args.out)
+
+
+if __name__ == "__main__":
+    main()

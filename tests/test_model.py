@@ -65,3 +65,14 @@ def test_history_model_shapes_and_translation_invariance():
     # shifting the positions in the history must not change the context
     shift = torch.tensor([100.0, -50.0, 0, 0, 0, 0])
     torch.testing.assert_close(model.make_context(hist_S + shift, hist_A), ctx)
+
+
+def test_build_model_linear_round_trip():
+    from src.model import build_model
+
+    torch.manual_seed(0)
+    X, U = torch.randn(50, 6), torch.randn(50, 2)
+    m = LinearDynamics().fit(X, U, X + 0.1 * torch.randn(50, 6))
+    m2 = build_model({"model_type": "linear"})
+    m2.load_state_dict(m.state_dict())
+    torch.testing.assert_close(m2(X, U), m(X, U))
