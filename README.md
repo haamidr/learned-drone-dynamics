@@ -20,7 +20,7 @@ pip install -r requirements.txt
 Run all commands from the project root.
 
 ```bash
-python -m pytest                # simulator, model and training tests
+python -m pytest                # all tests
 python -m src.generate_data     # writes data/nominal.npz
 python -m src.train             # trains the MLP, logs to MLflow
 python -m src.baseline          # linear least-squares baseline, same evaluation
@@ -98,6 +98,66 @@ all start predicting from the same states):
 python -m src.compare W0-nominal W2b-wind-input-1k H1-history --warmup 10
 ```
 
+## Serving: `/predict` API
+
+Export a trained model from MLflow into a plain folder, then serve it:
+
+```bash
+python -m src.export_model W0-nominal          # writes models/current/{model.pt, config.json, meta.json}
+uvicorn src.api:app --port 8000                # docs at http://127.0.0.1:8000/docs
+```
+
+```bash
+curl -X POST localhost:8000/predict -H "Content-Type: application/json"      -d '{"state": [0, 5, 0.3, -0.2, 0.1, 0.2], "thrusts": [2.3, 2.6]}'
+# {"next_state": [...6 values...], "state_names": ["px", ...], "dt": 0.05, "model_run": "W0-nominal"}
+```
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /predict` | `state` (6 numbers), `thrusts` (2); `wind` (2) only for wind-input models. Bad shapes or NaN give HTTP 422 |
+| `GET /health` | which model is loaded |
+| `POST /reload` | re-read `MODEL_DIR` (used after automatic retraining); keeps the old model if the new one fails to load |
+
+The API serves single-step models only (plain or wind-input); history models need a window of
+past steps. `MODEL_DIR` selects the folder (default `models/current`).
+
+### Docker
+
+```bash
+python -m src.export_model W0-nominal          # the image bakes in models/current
+docker build -t drone-dynamics-api .
+docker run -p 8000:8000 drone-dynamics-api
+# serve another model without rebuilding:
+docker run -p 8000:8000 -v "$PWD/models/current:/app/models/current:ro" drone-dynamics-api
+```
+
+The image installs only `requirements-api.txt` plus CPU-only torch (no MLflow).
+
+## Drift detection and automatic retraining
+
+```bash
+python -m src.drift --model-dir models/current [--api-url http://127.0.0.1:8000]
+```
+
+Simulates 150 five-second "production" flights with sensor noise. The drone starts nominal,
+then over flights 30-80 its mass ramps from 0.5 to 0.6 kg and a sideways wind from 0 to 0.3 N.
+For each flight the monitor scores the served model's one-step prediction error:
+
+1. **Calibrate**: the first 20 flights set the threshold (mean + 4 std of their scores).
+2. **Detect**: 3 flights in a row above the threshold raise an alarm.
+3. **Retrain**: collect 10 fresh flights, fine-tune a copy of the model on 8, compare with the
+   current model on the other 2, and promote only if it is better.
+4. **Promote**: write the new model atomically to `--out-dir` (default: the model folder) and,
+   with `--api-url`, call `/reload` so the API serves it immediately.
+
+Everything goes to one MLflow run (`drift-monitor`, with each retrain as a nested run and a
+`drift_monitor.png` plot). The flights are saved as the drifted dataset `data/drift_stream.npz`.
+A fixed-condition drifted dataset can also be made with
+`python -m src.generate_data --mass 0.6 --wind 0.3 0 --out data/drifted.npz`.
+
+`--model-dir models/current` replaces the served model on promotion. To restore the nominal
+one: `python -m src.export_model W0-nominal`.
+
 ## Layout
 
 | Path | Purpose |
@@ -111,4 +171,8 @@ python -m src.compare W0-nominal W2b-wind-input-1k H1-history --warmup 10
 | `src/baseline.py` | linear baseline run |
 | `src/finetune.py` | fine-tune a saved model on new data |
 | `src/compare.py` | evaluate saved models side by side on identical test flights |
-| `tests/` | simulator, model and training tests |
+| `src/export_model.py` | copy a model from MLflow into a plain folder for serving |
+| `src/api.py` | FastAPI `/predict`, `/health`, `/reload` |
+| `src/drift.py` | drift stream, detection, automatic retraining and promotion |
+| `Dockerfile`, `requirements-api.txt` | API container |
+| `tests/` | simulator, model, training, API and drift tests |

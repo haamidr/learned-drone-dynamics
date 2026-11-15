@@ -6,3 +6,4 @@ data/
 mlruns/
 mlartifacts/
 mlflow.db
+models/
