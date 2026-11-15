@@ -19,11 +19,15 @@ def hover_controller(x, rng, noise=0.05):
     return np.clip(u, THRUST_LOW, THRUST_HIGH)
 
 
-def fly(x0, horizon, rng, noise=0.05, dt=DT):
-    """Fly `horizon` steps under hover_controller. Returns states (H+1, 6) and thrusts (H, 2)."""
+def fly(x0, horizon, rng, noise=0.05, dt=DT, **params):
+    """Fly `horizon` steps under hover_controller. Returns states (H+1, 6) and thrusts (H, 2).
+
+    Extra keyword arguments (e.g. wind=(wx, wz)) are passed to the simulator. The controller
+    does not know about wind; it just reacts to the drift it causes.
+    """
     states, thrusts = [np.asarray(x0, dtype=float)], []
     for _ in range(horizon):
         u = hover_controller(states[-1], rng, noise)
         thrusts.append(u)
-        states.append(step(states[-1], u, dt=dt))
+        states.append(step(states[-1], u, dt=dt, **params))
     return np.array(states), np.array(thrusts)

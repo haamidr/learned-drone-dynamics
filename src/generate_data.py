@@ -1,9 +1,12 @@
-"""Generate training data and save it to data/nominal.npz.
+"""Generate training data and save it to an .npz file (default data/nominal.npz).
 
 Two kinds of data:
   * uniform samples: random states and thrusts covering the whole state box, one step each
   * trajectories: realistic flights under the hover controller (with extra thrust noise),
     used both as extra one-step samples and for multi-step training
+
+Wind (a constant force in newtons, `wind=(wx, wz)`) is either fixed with --wind, or drawn
+at random per sample / per trajectory with --wind-max. The wind used is saved alongside.
 """
 import argparse
 from pathlib import Path
@@ -23,18 +26,29 @@ TRAJ_START_HIGH = np.array([5.0, 10.0, 1.5, 1.5, 0.3, 1.0])
 TRAJ_NOISE = 0.15  # 3x the evaluation noise, so training flights explore more
 
 
-def generate_uniform(n_samples, rng, dt=DT):
+def sample_wind(n, rng, wind=(0.0, 0.0), wind_max=None):
+    """(n, 2) wind forces: fixed `wind`, or uniform in [-wind_max, wind_max] per component."""
+    if wind_max is not None:
+        return rng.uniform(-np.asarray(wind_max), wind_max, size=(n, 2))
+    return np.tile(np.asarray(wind, dtype=float), (n, 1))
+
+
+def generate_uniform(n_samples, rng, winds, dt=DT):
     X = rng.uniform(STATE_LOW, STATE_HIGH, size=(n_samples, 6))
     U = rng.uniform(THRUST_LOW, THRUST_HIGH, size=(n_samples, 2))
-    Y = np.stack([step(x, u, dt=dt) for x, u in zip(X, U)])
+    Y = np.array([step(x, u, dt=dt, wind=w) for x, u, w in zip(X, U, winds)]).reshape(-1, 6)
     return X, U, Y
 
 
-def generate_trajectories(n_traj, length, rng, noise=TRAJ_NOISE):
+def generate_trajectories(n_traj, length, rng, winds=None, noise=TRAJ_NOISE):
     """Returns states (n_traj, length + 1, 6) and thrusts (n_traj, length, 2)."""
-    S, A = zip(*(fly(rng.uniform(TRAJ_START_LOW, TRAJ_START_HIGH), length, rng, noise)
-                 for _ in range(n_traj)))
-    return np.array(S), np.array(A)
+    winds = np.zeros((n_traj, 2)) if winds is None else winds
+    S, A = [], []
+    for w in winds:
+        s, a = fly(rng.uniform(TRAJ_START_LOW, TRAJ_START_HIGH), length, rng, noise, wind=w)
+        S.append(s)
+        A.append(a)
+    return np.array(S).reshape(n_traj, length + 1, 6), np.array(A).reshape(n_traj, length, 2)
 
 
 def main():
@@ -42,16 +56,23 @@ def main():
     parser.add_argument("--n", type=int, default=50_000, help="uniform one-step samples")
     parser.add_argument("--n-traj", type=int, default=500, help="controller trajectories")
     parser.add_argument("--traj-len", type=int, default=100, help="steps per trajectory")
+    parser.add_argument("--wind", type=float, nargs=2, default=(0.0, 0.0), metavar=("WX", "WZ"),
+                        help="fixed wind force in N")
+    parser.add_argument("--wind-max", type=float, nargs=2, default=None, metavar=("WX", "WZ"),
+                        help="random wind per sample/trajectory, uniform in +-these values")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default="data/nominal.npz")
     args = parser.parse_args()
 
     rng = np.random.default_rng(args.seed)
-    X, U, Y = generate_uniform(args.n, rng)
-    S, A = generate_trajectories(args.n_traj, args.traj_len, rng)
+    W = sample_wind(args.n, rng, args.wind, args.wind_max)
+    X, U, Y = generate_uniform(args.n, rng, W)
+    W_traj = sample_wind(args.n_traj, rng, args.wind, args.wind_max)
+    S, A = generate_trajectories(args.n_traj, args.traj_len, rng, W_traj)
 
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    np.savez(args.out, states=X, thrusts=U, next_states=Y, traj_states=S, traj_thrusts=A, dt=DT)
+    np.savez(args.out, states=X, thrusts=U, next_states=Y, wind=W,
+             traj_states=S, traj_thrusts=A, traj_wind=W_traj, dt=DT)
     print(f"saved {args.n} uniform samples and {args.n_traj} x {args.traj_len}-step "
           f"trajectories to {args.out}")
 

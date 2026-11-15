@@ -31,34 +31,44 @@ class DynamicsMLP(nn.Module):
     The physics does not depend on where the drone is, so positions are dropped from the
     network input: delta = f(vx, vz, phi, omega, u). This makes the model exactly
     translation-invariant and stops position drift from pushing inputs out of range.
+
+    With context_dim > 0 the network also receives a context vector (here: the wind force),
+    i.e. delta = f(vx, vz, phi, omega, u, c). With context_dim = 0 any context is ignored.
     """
 
-    def __init__(self, state_dim=6, input_dim=2, hidden_size=128, num_layers=3):
+    def __init__(self, state_dim=6, input_dim=2, hidden_size=128, num_layers=3, context_dim=0):
         super().__init__()
-        layers, d = [], state_dim - N_POS + input_dim
+        self.context_dim = context_dim
+        d_in = state_dim - N_POS + input_dim + context_dim
+        layers, d = [], d_in
         for _ in range(num_layers):
             layers += [nn.Linear(d, hidden_size), nn.Tanh()]
             d = hidden_size
         layers.append(nn.Linear(d, state_dim))
         self.net = nn.Sequential(*layers)
-        self.in_norm = Normalizer(state_dim - N_POS + input_dim)
+        self.in_norm = Normalizer(d_in)
         self.out_norm = Normalizer(state_dim)
 
-    @staticmethod
-    def _inputs(states, thrusts):
-        return torch.cat([states[..., N_POS:], thrusts], dim=-1)
+    def _inputs(self, states, thrusts, context=None):
+        parts = [states[..., N_POS:], thrusts]
+        if self.context_dim:
+            if context is None:
+                raise ValueError("this model was built with context_dim > 0 and needs context")
+            parts.append(context)
+        return torch.cat(parts, dim=-1)
 
-    def fit_normalizers(self, states, thrusts, next_states):
-        self.in_norm.fit(self._inputs(states, thrusts))
+    def fit_normalizers(self, states, thrusts, next_states, context=None):
+        self.in_norm.fit(self._inputs(states, thrusts, context))
         self.out_norm.fit(next_states - states)
 
-    def forward_normalized(self, states, thrusts):
+    def forward_normalized(self, states, thrusts, context=None):
         """Normalized delta prediction; used for the training loss."""
-        return self.net(self.in_norm.normalize(self._inputs(states, thrusts)))
+        return self.net(self.in_norm.normalize(self._inputs(states, thrusts, context)))
 
-    def forward(self, states, thrusts):
+    def forward(self, states, thrusts, context=None):
         """Predicted next state in physical units."""
-        return states + self.out_norm.denormalize(self.forward_normalized(states, thrusts))
+        delta = self.out_norm.denormalize(self.forward_normalized(states, thrusts, context))
+        return states + delta
 
 
 class LinearDynamics(nn.Module):
@@ -69,6 +79,7 @@ class LinearDynamics(nn.Module):
 
     def __init__(self, state_dim=6, input_dim=2):
         super().__init__()
+        self.context_dim = 0
         self.register_buffer("W", torch.zeros(state_dim + input_dim + 1, state_dim))
 
     @staticmethod
@@ -82,5 +93,5 @@ class LinearDynamics(nn.Module):
         self.W.copy_(torch.linalg.lstsq(A, B).solution.float())
         return self
 
-    def forward(self, states, thrusts):
+    def forward(self, states, thrusts, context=None):  # context ignored, kept for a shared interface
         return states + self._features(states, thrusts) @ self.W

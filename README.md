@@ -24,6 +24,7 @@ python -m pytest                # simulator, model and training tests
 python -m src.generate_data     # writes data/nominal.npz
 python -m src.train             # trains the MLP, logs to MLflow
 python -m src.baseline          # linear least-squares baseline, same evaluation
+python -m src.finetune --base-run <run_id> --data <file.npz>   # adapt a trained model
 mlflow ui --backend-store-uri sqlite:///mlflow.db   # http://127.0.0.1:5000
 ```
 
@@ -36,6 +37,14 @@ Use `--run-name` on `train`/`baseline` to label runs in the MLflow UI.
 - **uniform**: 50k random states and thrusts across the whole state box, one step each
 - **trajectories**: 500 five-second flights under a PD hover controller with thrust
   noise (`src/controller.py`), used as extra one-step samples and for multi-step training
+
+Wind is a constant force in newtons, `(wx, wz)`, added in the simulator. Weight is 4.9 N,
+so 1 N sideways is about 20% of it.
+
+```bash
+python -m src.generate_data --wind-max 1.0 0.0 --out data/wind_mixed.npz      # random wind per sample/flight
+python -m src.generate_data --n 0 --n-traj 20 --wind 0.5 0.0 --seed 7 --out data/wind_0.5_small.npz
+```
 
 ## Model and training
 
@@ -50,6 +59,7 @@ Config (`configs/train.json`):
 | `hidden_size`, `num_layers` | MLP size |
 | `learning_rate`, `epochs`, `batch_size` | Adam with cosine learning-rate decay |
 | `use_trajectories` | add trajectory transitions to the one-step training set |
+| `use_wind_input` | give the model the wind force as an extra input (needs data with varied wind) |
 | `multistep_horizon`, `multistep_weight` | extra loss from rolling the model forward on its own predictions; weight 0 disables. 0.01 beat 0, 0.1 and 1.0; at 1.0 it wrecks one-step accuracy |
 
 ## Evaluation
@@ -62,6 +72,9 @@ Every run logs:
   own predictions. Logged as `rollout_pos_err_{20,50,100}`, per-state
   `rollout_err_<state>_{20,50,100}`, the full `rollout_pos_err_curve`, and a
   `rollouts.png` plot of true vs predicted paths.
+- the same rollouts in a constant sideways wind of 0.25, 0.5 and 1.0 N, logged with a
+  `wind<force>_` prefix (e.g. `wind0.5_rollout_pos_err_20`) and `rollouts_wind<force>.png`.
+  Models with a wind input are told the true wind.
 
 ## Layout
 
@@ -74,4 +87,5 @@ Every run logs:
 | `src/train.py` | training (one-step + multi-step loss) and MLflow logging |
 | `src/evaluate.py` | one-step and rollout metrics, plots |
 | `src/baseline.py` | linear baseline run |
+| `src/finetune.py` | fine-tune a saved model on new data |
 | `tests/` | simulator, model and training tests |

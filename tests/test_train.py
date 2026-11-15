@@ -19,4 +19,4 @@ def test_multistep_loss_horizon_one_matches_one_step_error():
     model = DynamicsMLP(hidden_size=16, num_layers=2)
     model.fit_normalizers(torch.randn(50, 6), torch.randn(50, 2), torch.randn(50, 6))
     expected = torch.mean(((model(S[:, 0], A[:, 0]) - S[:, 1]) / model.out_norm.std) ** 2)
-    torch.testing.assert_close(multistep_loss(model, S, A, horizon=1, batch_size=4), expected)
+    torch.testing.assert_close(multistep_loss(model, S, A, torch.zeros(1, 2), horizon=1, batch_size=4), expected)

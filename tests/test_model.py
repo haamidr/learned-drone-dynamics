@@ -35,3 +35,18 @@ def test_linear_baseline_recovers_linear_system():
     Y = X + torch.cat([X, U, torch.ones(500, 1)], -1) @ W_true
     model = LinearDynamics().fit(X, U, Y)
     torch.testing.assert_close(model.W, W_true, atol=1e-4, rtol=0)
+
+
+def test_context_model_uses_context():
+    torch.manual_seed(0)
+    model = DynamicsMLP(hidden_size=16, num_layers=2, context_dim=2)
+    x, u = torch.randn(3, 6), torch.randn(3, 2)
+    out_a = model(x, u, torch.zeros(3, 2))
+    out_b = model(x, u, torch.ones(3, 2))
+    assert out_a.shape == (3, 6) and not torch.allclose(out_a, out_b)
+
+
+def test_model_without_context_ignores_it():
+    model = DynamicsMLP(hidden_size=16, num_layers=2)
+    x, u = torch.randn(3, 6), torch.randn(3, 2)
+    torch.testing.assert_close(model(x, u, torch.ones(3, 2)), model(x, u))

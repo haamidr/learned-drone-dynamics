@@ -18,15 +18,14 @@ def main():
 
     with open(args.config) as f:
         cfg = json.load(f)
-    (Xtr, Utr, Ytr), (Xva, Uva, Yva), _ = load_data(
-        args.data, cfg["val_frac"], cfg["seed"], cfg.get("use_trajectories", True)
-    )
-    model = LinearDynamics().fit(Xtr, Utr, Ytr)
+    train, val, _ = load_data(args.data, cfg["val_frac"], cfg["seed"],
+                              cfg.get("use_trajectories", True))
+    model = LinearDynamics().fit(*train[:3])
 
     mlflow.set_experiment(EXPERIMENT)
     with mlflow.start_run(run_name=args.run_name):
         mlflow.log_params({"data": args.data, "model": "linear", "seed": cfg["seed"]})
-        results = log_evaluation(model, Xva, Uva, Yva)
+        results = log_evaluation(model, *val)
         print(f"one-step val MSE: {results['val_one_step_mse']:.3e}")
 
 

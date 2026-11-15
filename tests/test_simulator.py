@@ -27,3 +27,13 @@ def test_controller_keeps_drone_level():
     states, thrusts = fly([0, 5, 0.5, -0.5, 0.1, 0.1], horizon=100, rng=rng)
     assert states.shape == (101, 6) and thrusts.shape == (100, 2)
     assert np.abs(states[:, 4]).max() < 0.3
+
+
+def test_wind_pushes_hovering_drone():
+    """A horizontal wind force F on a level hovering drone gives acceleration F / m."""
+    from src.simulator import MASS
+
+    x = np.zeros(6)
+    x = step(x, np.array([HOVER, HOVER]), wind=(0.5, 0.0))
+    np.testing.assert_allclose(x[2], 0.5 / MASS * DT, rtol=1e-9)
+    np.testing.assert_allclose(x[3], 0.0, atol=1e-12)
