@@ -50,3 +50,18 @@ def test_model_without_context_ignores_it():
     model = DynamicsMLP(hidden_size=16, num_layers=2)
     x, u = torch.randn(3, 6), torch.randn(3, 2)
     torch.testing.assert_close(model(x, u, torch.ones(3, 2)), model(x, u))
+
+
+def test_history_model_shapes_and_translation_invariance():
+    from src.model import HistoryDynamics
+
+    torch.manual_seed(0)
+    model = HistoryDynamics(history_len=5, latent_dim=3, hidden_size=16, num_layers=2)
+    hist_S, hist_A = torch.randn(4, 6, 6), torch.randn(4, 5, 2)
+    ctx = model.make_context(hist_S, hist_A)
+    assert ctx.shape == (4, 3)
+    x, u = torch.randn(4, 6), torch.randn(4, 2)
+    assert model(x, u, ctx).shape == (4, 6)
+    # shifting the positions in the history must not change the context
+    shift = torch.tensor([100.0, -50.0, 0, 0, 0, 0])
+    torch.testing.assert_close(model.make_context(hist_S + shift, hist_A), ctx)

@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from src.evaluate import log_evaluation, one_step_mse
-from src.model import DynamicsMLP
+from src.model import build_model
 
 EXPERIMENT = "learned-drone-dynamics"
 
@@ -61,6 +61,16 @@ def load_data(path, val_frac, seed, use_trajectories=True):
     return train, val, (S[traj_tr], A[traj_tr], Wt[traj_tr])
 
 
+def load_trajectories(path, val_frac, seed):
+    """Train/val trajectories split by flight, each (states, thrusts, wind) as in load_data."""
+    d = np.load(path)
+    t = lambda k: torch.tensor(d[k], dtype=torch.float32)
+    S, A = t("traj_states"), t("traj_thrusts")
+    Wt = t("traj_wind") if "traj_wind" in d else torch.zeros(len(S), 2)
+    tr, va = _split(len(S), val_frac, seed)
+    return (S[tr], A[tr], Wt[tr]), (S[va], A[va], Wt[va])
+
+
 def multistep_loss(model, S, A, Wt, horizon, batch_size):
     """Roll the model forward `horizon` steps on random trajectory windows.
 
@@ -81,11 +91,6 @@ def multistep_loss(model, S, A, Wt, horizon, batch_size):
         x = model(x, thrusts[:, k], wind)
         loss = loss + torch.mean(((x - states[:, k + 1]) / model.out_norm.std) ** 2)
     return loss / horizon
-
-
-def build_model(cfg):
-    return DynamicsMLP(hidden_size=cfg["hidden_size"], num_layers=cfg["num_layers"],
-                       context_dim=2 if cfg.get("use_wind_input") else 0)
 
 
 def save_model(model, cfg):
@@ -155,6 +160,73 @@ def fit(model, train, val, traj, cfg):
         print(f"epoch {epoch:3d}  " + "  ".join(f"{k} {v:.3e}" for k, v in metrics.items()))
 
 
+def history_losses(model, S, A, horizon, batch_size, generator=None):
+    """Losses for a HistoryDynamics model on random trajectory windows.
+
+    Each window is K observed steps (history -> context) followed by `horizon` steps to
+    predict. Returns (one_step, multi_step):
+      one_step:   teacher-forced, each future step predicted from the true state
+      multi_step: open-loop, the model feeds on its own predictions (as in multistep_loss)
+    Both are in units of the one-step delta std.
+    """
+    K = model.history_len
+    n, T = A.shape[:2]
+    i = torch.randint(n, (batch_size, 1), generator=generator)
+    t0 = torch.randint(T - K - horizon + 1, (batch_size, 1), generator=generator)
+    steps = t0 + torch.arange(K + horizon + 1)
+    states, thrusts = S[i, steps], A[i, steps[:, :-1]]  # (B, K+H+1, 6), (B, K+H, 2)
+    context = model.make_context(states[:, : K + 1], thrusts[:, :K])
+
+    std = model.out_norm.std
+    x_true, u = states[:, K:], thrusts[:, K:]
+    ctx = context[:, None].expand(-1, horizon, -1)
+    pred = model(x_true[:, :-1], u, ctx)  # teacher-forced, all steps at once
+    one_step = torch.mean(((pred - x_true[:, 1:]) / std) ** 2)
+
+    x, multi = x_true[:, 0], 0.0
+    for k in range(horizon):
+        x = model(x, u[:, k], context)
+        multi = multi + torch.mean(((x - x_true[:, k + 1]) / std) ** 2)
+    return one_step, multi / horizon
+
+
+def fit_history(model, traj, traj_val, cfg):
+    """Train a HistoryDynamics model on trajectory windows only (it needs a history per sample).
+
+    Loss = one-step (teacher-forced) + multistep_weight * open-loop multi-step. An epoch is as
+    many batches as there are trajectory transitions / batch_size.
+    """
+    S, A = traj[:2]
+    H, B = cfg["multistep_horizon"], cfg["batch_size"]
+    batches = S.shape[0] * A.shape[1] // B
+    opt = torch.optim.Adam(model.parameters(), lr=cfg["learning_rate"])
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg["epochs"])
+
+    for epoch in range(cfg["epochs"]):
+        model.train()
+        tot_one = tot_multi = 0.0
+        for _ in range(batches):
+            one, multi = history_losses(model, S, A, H, B)
+            loss = one + cfg["multistep_weight"] * multi
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            tot_one += one.item()
+            tot_multi += multi.item()
+        lr = sched.get_last_lr()[0]
+        sched.step()
+
+        model.eval()
+        with torch.no_grad():  # fixed validation windows so epochs are comparable
+            v_one, v_multi = history_losses(model, *traj_val[:2], H, 2048,
+                                            torch.Generator().manual_seed(0))
+        metrics = {"train_loss": tot_one / batches, "train_multistep_loss": tot_multi / batches,
+                   "val_window_one_step": v_one.item(), "val_window_multistep": v_multi.item(),
+                   "lr": lr}
+        mlflow.log_metrics(metrics, step=epoch)
+        print(f"epoch {epoch:3d}  " + "  ".join(f"{k} {v:.3e}" for k, v in metrics.items()))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/train.json")
@@ -166,16 +238,28 @@ def main():
         cfg = json.load(f)
     set_seed(cfg["seed"])
 
-    train, val, traj = load_data(args.data, cfg["val_frac"], cfg["seed"], cfg["use_trajectories"])
     model = build_model(cfg)
-    model.fit_normalizers(train[0], train[1], train[2], train[3])
-
     mlflow.set_experiment(EXPERIMENT)
+
+    if cfg.get("history_len", 0) > 0:
+        traj, traj_val = load_trajectories(args.data, cfg["val_frac"], cfg["seed"])
+        model.fit_normalizers(*traj[:2])
+        with mlflow.start_run(run_name=args.run_name):
+            mlflow.log_params(cfg)
+            mlflow.log_params({"data": args.data, "model": "mlp-history",
+                               "n_train": traj[1].shape[0] * traj[1].shape[1]})
+            fit_history(model, traj, traj_val, cfg)
+            log_evaluation(model)
+            save_model(model, cfg)
+        return
+
+    train, val, traj = load_data(args.data, cfg["val_frac"], cfg["seed"], cfg["use_trajectories"])
+    model.fit_normalizers(train[0], train[1], train[2], train[3])
     with mlflow.start_run(run_name=args.run_name):
         mlflow.log_params(cfg)
         mlflow.log_params({"data": args.data, "model": "mlp", "n_train": len(train[0])})
         fit(model, train, val, traj, cfg)
-        log_evaluation(model, *val)
+        log_evaluation(model, val)
         save_model(model, cfg)
 
 

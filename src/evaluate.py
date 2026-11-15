@@ -20,25 +20,35 @@ def one_step_mse(model, X, U, Y, W=None):
 
 
 @torch.no_grad()
-def rollout(model, n_rollouts=50, horizon=100, seed=123, wind=(0.0, 0.0)):
+def rollout(model, n_rollouts=50, horizon=100, seed=123, wind=(0.0, 0.0), warmup=None, **sim):
     """Open-loop multi-step prediction.
 
-    The true drone flies under `hover_controller` in a constant `wind`; the recorded thrusts
-    are replayed to the model, which only ever sees its own predictions after the first step.
-    Models with a wind input (context_dim > 0) are told the true wind.
-    Returns true and predicted states, both shaped (n_rollouts, horizon + 1, 6).
+    The true drone flies `warmup + horizon` steps under `hover_controller` in a constant
+    `wind`. The first `warmup` steps are history the model may observe (a history model
+    reads them; a wind-input model is told the true wind; others ignore it). From the end of
+    the warmup, the recorded thrusts are replayed to the model, which only ever sees its own
+    predictions. warmup defaults to the model's history length (0 for plain models).
+    Extra keyword arguments (e.g. mass=0.6) change the true drone's physics.
+    Returns true and predicted states over the horizon, both shaped (n_rollouts, horizon+1, 6).
     """
+    warmup = model.history_len if warmup is None else warmup
+    if warmup < model.history_len:
+        raise ValueError(f"warmup {warmup} is shorter than the model's history {model.history_len}")
     rng = np.random.default_rng(seed)
     true = np.zeros((n_rollouts, horizon + 1, 6))
     pred = np.zeros_like(true)
-    context = torch.tensor([wind], dtype=torch.float32)
+    wind_t = torch.tensor([wind], dtype=torch.float32)
     for r in range(n_rollouts):
         x0 = np.array([0.0, 5.0, *rng.uniform(-0.5, 0.5, 2), *rng.uniform(-0.1, 0.1, 2)])
-        states, thrusts = fly(x0, horizon, rng, wind=wind)
-        true[r] = states
-        x = torch.tensor(x0, dtype=torch.float32)[None]
-        pred[r, 0] = x0
-        for k, u in enumerate(torch.tensor(thrusts, dtype=torch.float32)):
+        states, thrusts = fly(x0, warmup + horizon, rng, wind=wind, **sim)
+        K = model.history_len
+        hist_S = torch.tensor(states[warmup - K : warmup + 1], dtype=torch.float32)[None]
+        hist_A = torch.tensor(thrusts[warmup - K : warmup], dtype=torch.float32)[None]
+        context = model.make_context(hist_S, hist_A, wind_t)
+        true[r] = states[warmup:]
+        x = torch.tensor(states[warmup], dtype=torch.float32)[None]
+        pred[r, 0] = states[warmup]
+        for k, u in enumerate(torch.tensor(thrusts[warmup:], dtype=torch.float32)):
             x = model(x, u[None], context)
             pred[r, k + 1] = x[0].numpy()
     return true, pred
@@ -78,16 +88,19 @@ def rollout_metrics(true, pred, prefix=""):
     return pos_err, metrics
 
 
-def log_evaluation(model, X_val, U_val, Y_val, W_val=None, winds=WIND_SWEEP):
+def log_evaluation(model, val=None, winds=WIND_SWEEP):
     """Compute and log all evaluation metrics and plots to the active MLflow run.
 
+    `val` is a (states, thrusts, next_states, wind) one-step set, or None to skip that metric
+    (history models need a history per sample, which plain one-step data does not have).
     Rollouts are run without wind (unprefixed metrics, rollouts.png) and at every
     horizontal wind force in `winds` (metrics prefixed e.g. wind0.5_, rollouts_wind0.5.png).
     """
     model.eval()
-    val_mse = one_step_mse(model, X_val, U_val, Y_val, W_val)
-    mlflow.log_metric("final_val_one_step_mse", val_mse)
-    results = {"val_one_step_mse": val_mse}
+    results = {}
+    if val is not None:
+        results["val_one_step_mse"] = one_step_mse(model, *val)
+        mlflow.log_metric("final_val_one_step_mse", results["val_one_step_mse"])
 
     for wx in (0.0, *winds):
         prefix = f"wind{wx:g}_" if wx else ""

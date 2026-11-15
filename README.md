@@ -60,7 +60,21 @@ Config (`configs/train.json`):
 | `learning_rate`, `epochs`, `batch_size` | Adam with cosine learning-rate decay |
 | `use_trajectories` | add trajectory transitions to the one-step training set |
 | `use_wind_input` | give the model the wind force as an extra input (needs data with varied wind) |
+| `history_len`, `latent_dim` | history model: infer hidden conditions from the last `history_len` steps (see below); 0 disables |
 | `multistep_horizon`, `multistep_weight` | extra loss from rolling the model forward on its own predictions; weight 0 disables. 0.01 beat 0, 0.1 and 1.0; at 1.0 it wrecks one-step accuracy |
+
+### History model
+
+With `history_len > 0`, an encoder reads the last K observed steps (speeds, tilt, rotation
+rate, thrusts and how they changed) and produces a small latent vector that the dynamics
+network uses in place of the wind. The wind is never given; the model has to infer it
+from how the drone has been moving. It trains on trajectory windows only (K history steps
++ `multistep_horizon` steps to predict), so it needs a dataset with plenty of flights:
+
+```bash
+python -m src.generate_data --n-traj 1000 --wind-max 1.0 0.0 --out data/wind_mixed_1k.npz
+python -m src.train --config <config with history_len 10, latent_dim 4> --data data/wind_mixed_1k.npz
+```
 
 ## Evaluation
 
@@ -74,7 +88,15 @@ Every run logs:
   `rollouts.png` plot of true vs predicted paths.
 - the same rollouts in a constant sideways wind of 0.25, 0.5 and 1.0 N, logged with a
   `wind<force>_` prefix (e.g. `wind0.5_rollout_pos_err_20`) and `rollouts_wind<force>.png`.
-  Models with a wind input are told the true wind.
+  Models with a wind input are told the true wind; history models first observe
+  `history_len` steps of flight.
+
+To compare saved models on identical test flights (all get the same 10-step warmup, and
+all start predicting from the same states):
+
+```bash
+python -m src.compare W0-nominal W2b-wind-input-1k H1-history --warmup 10
+```
 
 ## Layout
 
@@ -88,4 +110,5 @@ Every run logs:
 | `src/evaluate.py` | one-step and rollout metrics, plots |
 | `src/baseline.py` | linear baseline run |
 | `src/finetune.py` | fine-tune a saved model on new data |
+| `src/compare.py` | evaluate saved models side by side on identical test flights |
 | `tests/` | simulator, model and training tests |
