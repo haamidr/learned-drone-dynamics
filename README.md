@@ -151,19 +151,37 @@ python -m src.drift --model-dir models/current [--api-url http://127.0.0.1:8000]
 
 Simulates 150 five-second "production" flights with sensor noise. The drone starts nominal,
 then over flights 30-80 its mass ramps from 0.5 to 0.6 kg and a sideways wind from 0 to 0.3 N.
-For each flight the monitor scores the served model's one-step prediction error:
+At flight 115 conditions return to nominal (payload dropped, wind stops; `--no-revert` to
+keep the drift). For each flight the monitor scores the served model's one-step prediction error:
 
 1. **Calibrate**: the first 20 flights set the threshold (mean + 4 std of their scores).
 2. **Detect**: 3 flights in a row above the threshold raise an alarm.
-3. **Retrain**: collect 10 fresh flights, fine-tune a copy of the model on 8, compare with the
-   current model on the other 2, and promote only if it is better.
-4. **Promote**: write the new model atomically to `--out-dir` (default: the model folder) and,
+3. **Reuse**: every model ever served is kept in a pool. If one of them fits the 3 alarm
+   flights (score under the threshold), switch back to it immediately: no data collection,
+   no retraining. This is what happens when conditions return to something seen before.
+4. **Retrain** (only if no stored model fits): collect 10 fresh flights, fine-tune a copy of the
+   model on 8, compare with the current model on the other 2, and promote only if it is better.
+5. **Promote**: write the new model atomically to `--out-dir` (default: the model folder) and,
    with `--api-url`, call `/reload` so the API serves it immediately.
 
 Everything goes to one MLflow run (`drift-monitor`, with each retrain as a nested run and a
 `drift_monitor.png` plot). The flights are saved as the drifted dataset `data/drift_stream.npz`.
 A fixed-condition drifted dataset can also be made with
 `python -m src.generate_data --mass 0.6 --wind 0.3 0 --out data/drifted.npz`.
+
+Why a pool instead of mixing old data into retraining ("replay"): the model is not told
+which conditions it is in, so trained on both it averages them and is wrong for both.
+Measured on the same 8 drifted flights, error at 1 s:
+
+| retraining data | drifted physics | normal physics |
+|---|---|---|
+| drifted flights only | 0.7 cm | 85 cm |
+| drifted + 8 nominal flights (replay) | 66 cm | 19 cm |
+
+With the pool, when conditions revert at flight 115 the original model is back in service at
+flight 117. With `--no-pool` the monitor instead spends 10 flights at about 14x the threshold
+collecting data, then promotes a retrained nominal model that is 8x less accurate than the
+original (0.94 vs 0.11 cm at 1 s), because it learned from only 8 noisy flights.
 
 `--model-dir models/current` replaces the served model on promotion. To restore the nominal
 one: `python -m src.export_model W0-nominal`.

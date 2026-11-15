@@ -11,8 +11,16 @@ monitor scores how well the served model predicted each observed step:
 
 The first `ref_flights` flights calibrate a threshold (mean + k std of their scores; with
 sensor noise the score never reaches 0). `patience` flights in a row above the threshold
-raise an alarm. The monitor then collects `collect` fresh flights, fine-tunes a copy of the
-model on them, and promotes it only if it beats the current model on held-out flights.
+raise an alarm. The monitor first checks its pool of every model it has served: if one of
+them fits the flights that raised the alarm (score under the threshold), it switches back
+to that model at once (conditions returned to something seen before). Otherwise it collects
+`collect` fresh flights, fine-tunes a copy of the model on them, and promotes it only if it
+beats the current model on held-out flights; the new model joins the pool.
+
+Why a pool and not "replay" (mixing old data into retraining): the model is not told the
+conditions, so trained on both regimes it averages them and is wrong for both. Measured:
+replay gave 66 cm error at 1 s on drifted physics and 19 cm on normal physics, versus
+0.7 cm and 0.11 cm for the specialised models.
 Promotion writes the model atomically to the model folder (and optionally calls the API's
 /reload). The threshold stays fixed: the goal of retraining is to get back to the noise floor.
 
@@ -50,13 +58,17 @@ FLIGHT_STEPS = 100
 
 @dataclass
 class DriftSchedule:
-    """Nominal until `start`, linear ramp to the drifted values by `end`, then constant."""
+    """Nominal until `start`, linear ramp to the drifted values by `end`, constant until
+    `revert` (payload dropped, wind stops), then nominal again. revert=None never reverts."""
     start: int = 30
     end: int = 80
     mass: float = 0.6
     wind_x: float = 0.3
+    revert: int | None = 115
 
     def at(self, flight):
+        if self.revert is not None and flight >= self.revert:
+            return MASS, 0.0
         a = float(np.clip((flight - self.start) / (self.end - self.start), 0.0, 1.0))
         return MASS + a * (self.mass - MASS), a * self.wind_x
 
@@ -120,7 +132,7 @@ def notify_api(api_url):
         return False
 
 
-def plot_stream(log, threshold, schedule, alarms, promotions):
+def plot_stream(log, threshold, schedule, alarms, promotions, switches=()):
     flights = np.array([r["flight"] for r in log])
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 6), sharex=True,
                                    gridspec_kw={"height_ratios": [3, 1]})
@@ -130,13 +142,18 @@ def plot_stream(log, threshold, schedule, alarms, promotions):
         ax1.axvline(f, color="C3", alpha=0.4)
     for f in promotions:
         ax1.axvline(f, color="C2", alpha=0.6)
+    for f in switches:
+        ax1.axvline(f, color="C1", alpha=0.8, ls=":")
     ax1.plot([], [], color="C3", alpha=0.4, label="alarm")
     ax1.plot([], [], color="C2", alpha=0.6, label="new model promoted")
+    ax1.plot([], [], color="C1", alpha=0.8, ls=":", label="switched to stored model")
     ax1.set(ylabel="prediction error score", title="Drift monitor")
     ax1.legend(loc="upper left", fontsize=8)
     ax2.plot(flights, [r["true_mass"] for r in log], label="mass (kg)")
     ax2.plot(flights, [r["true_wind_x"] for r in log], label="wind (N)")
     ax2.axvspan(schedule.start, schedule.end, color="0.9")
+    if schedule.revert is not None:
+        ax2.axvline(schedule.revert, color="0.5", ls="--")
     ax2.set(xlabel="flight", ylabel="true value")
     ax2.legend(loc="upper left", fontsize=8)
     fig.tight_layout()
@@ -156,23 +173,28 @@ def main():
     p.add_argument("--val-flights", type=int, default=2)
     p.add_argument("--ft-epochs", type=int, default=150)
     p.add_argument("--ft-lr", type=float, default=1e-4)
+    p.add_argument("--no-revert", action="store_true", help="drift never reverts")
+    p.add_argument("--no-pool", action="store_true",
+                   help="always retrain on alarm, never switch back to a stored model")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--stream-out", default="data/drift_stream.npz")
     args = p.parse_args()
     out_dir = args.out_dir or args.model_dir
 
-    schedule = DriftSchedule()
+    schedule = DriftSchedule(revert=None) if args.no_revert else DriftSchedule()
     rng = np.random.default_rng(args.seed)
     set_seed(args.seed)
     model, cfg, meta = load_dir(args.model_dir)
-    original = copy.deepcopy(model)
     ft_cfg = {**cfg, "epochs": args.ft_epochs, "learning_rate": args.ft_lr}
 
     mlflow.set_experiment(EXPERIMENT)
     with mlflow.start_run(run_name="drift-monitor"):
         mlflow.log_params({**{k: v for k, v in vars(args).items()}, **{f"drift_{k}": v for k, v in asdict(schedule).items()},
                            "initial_model": meta.get("run_name", args.model_dir)})
-        ref_scores, log, alarms, promotions = [], [], [], []
+        ref_scores, log, alarms, promotions, switches = [], [], [], [], []
+        pool = [{"version": 0, "model": model, "cfg": cfg,
+                 "meta": {**meta, "version": 0}}]  # every model served so far
+        last_flights = deque(maxlen=args.patience)  # the flights behind an alarm
         threshold, consecutive, collecting, version = None, 0, None, 0
         stream_S, stream_A, stream_mass, stream_wind = [], [], [], []
         recent = deque(maxlen=args.collect)
@@ -186,6 +208,7 @@ def main():
             mlflow.log_metrics({"score": score, "true_mass": mass, "true_wind_x": wind_x,
                                 "model_version": version}, step=f)
             recent.append((S, A))
+            last_flights.append((S, A))
 
             if f < args.ref_flights:  # calibration period
                 ref_scores.append(score)
@@ -219,12 +242,13 @@ def main():
                 print(f"flight {f:3d}: retrained on {len(train_fl)} flights; val score "
                       f"{curr:.3e} -> {cand:.3e} ({'promoted' if accepted else 'rejected'})")
                 if accepted:
-                    model, version = candidate.eval(), version + 1
+                    model, version = candidate.eval(), len(pool)
                     promotions.append(f)
-                    promote(model, ft_cfg, out_dir, {
-                        "run_id": run_id, "run_name": f"retrain-flight{f}",
-                        "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                        "version": version})
+                    new_meta = {"run_id": run_id, "run_name": f"retrain-flight{f}",
+                                "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                "version": version}
+                    pool.append({"version": version, "model": model, "cfg": ft_cfg, "meta": new_meta})
+                    promote(model, ft_cfg, out_dir, new_meta)
                     if args.api_url and notify_api(args.api_url):
                         print(f"  API at {args.api_url} reloaded")
                 consecutive = 0
@@ -236,7 +260,27 @@ def main():
                 mlflow.log_metric("alarm", 1, step=f)
                 print(f"flight {f:3d}: DRIFT ALARM (score {score:.3e} > {threshold:.3e} for "
                       f"{args.patience} flights; true mass {mass:.3f} kg, wind {wind_x:.3f} N)")
-                collecting, consecutive = args.collect, 0
+                consecutive = 0
+                # 1) does a model we already have fit these flights? then switch, no retrain
+                if not args.no_pool:
+                    fits = [(np.mean([flight_score(e["model"], *fl) for fl in last_flights]), e)
+                            for e in pool if e["version"] != version]
+                    if fits:
+                        best_score, best = min(fits, key=lambda t: t[0])
+                        if best_score <= threshold:
+                            model, version = best["model"], best["version"]
+                            switches.append(f)
+                            mlflow.log_metric("switch", best["version"], step=f)
+                            promote(model, best["cfg"], out_dir, {
+                                **best["meta"], "reinstated_at_flight": f,
+                                "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+                            print(f"  switched back to stored model v{version} "
+                                  f"({best['meta'].get('run_name', '?')}), score {best_score:.3e}; no retrain needed")
+                            if args.api_url and notify_api(args.api_url):
+                                print(f"  API at {args.api_url} reloaded")
+                            continue
+                # 2) otherwise gather fresh data and retrain
+                collecting = args.collect
                 recent.clear()
 
         # save the stream as the drifted dataset
@@ -245,22 +289,28 @@ def main():
                  mass=np.array(stream_mass), traj_wind=np.stack([np.array(stream_wind), np.zeros(len(stream_wind))], 1),
                  sensor_noise=SENSOR_NOISE)
 
-        # summary: original vs final model on fully drifted and nominal physics
+        # summary: every model in the pool on fully drifted and on nominal physics
         print("\nrollout position error at 1 s / 2.5 s (noise-free test flights):")
-        for label, sim in [("drifted", dict(mass=schedule.mass, wind=(schedule.wind_x, 0.0))),
-                           ("nominal", dict(mass=MASS, wind=(0.0, 0.0)))]:
-            for name, m in [("original", original), ("final", model)]:
-                pos, _ = rollout_metrics(*rollout(m, **sim))
-                mlflow.log_metrics({f"{label}_{name}_pos_err_20": float(pos[20]),
-                                    f"{label}_{name}_pos_err_50": float(pos[50])})
-                print(f"  {label:8s} physics, {name:8s} model: {pos[20] * 100:7.2f} cm / {pos[50] * 100:7.2f} cm")
+        print(f"  {'model':28s} {'drifted physics':>20s} {'nominal physics':>20s}")
+        for e in pool:
+            cells = []
+            for label, sim in [("drifted", dict(mass=schedule.mass, wind=(schedule.wind_x, 0.0))),
+                               ("nominal", dict(mass=MASS, wind=(0.0, 0.0)))]:
+                pos, _ = rollout_metrics(*rollout(e["model"], **sim))
+                mlflow.log_metrics({f"v{e['version']}_{label}_pos_err_20": float(pos[20]),
+                                    f"v{e['version']}_{label}_pos_err_50": float(pos[50])})
+                cells.append(f"{pos[20] * 100:7.2f} / {pos[50] * 100:7.2f} cm")
+            name = f"v{e['version']} {e['meta'].get('run_name', '')}"
+            print(f"  {name:28s} {cells[0]:>20s} {cells[1]:>20s}")
 
-        fig = plot_stream(log, threshold, schedule, alarms, promotions)
+        fig = plot_stream(log, threshold, schedule, alarms, promotions, switches)
         mlflow.log_figure(fig, "drift_monitor.png")
         fig.savefig(Path(args.stream_out).with_suffix(".png"), dpi=110)
         plt.close(fig)
-        mlflow.log_metrics({"n_alarms": len(alarms), "n_promotions": len(promotions)})
-        print(f"\n{len(alarms)} alarms, {len(promotions)} promotions; final model version {version}")
+        mlflow.log_metrics({"n_alarms": len(alarms), "n_promotions": len(promotions),
+                            "n_switches": len(switches)})
+        print(f"\n{len(alarms)} alarms, {len(promotions)} retrains promoted, {len(switches)} "
+              f"switches to stored models; final model version {version}")
 
 
 if __name__ == "__main__":

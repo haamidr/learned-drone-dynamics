@@ -36,3 +36,10 @@ def test_promote_round_trip(tmp_path):
     assert cfg == CFG and meta["version"] == 1
     assert flight_score(loaded, S, A) == flight_score(model, S, A)
     assert not (tmp_path / "m.tmp").exists()
+
+
+def test_schedule_reverts_to_nominal():
+    s = DriftSchedule(start=10, end=20, mass=0.6, wind_x=0.3, revert=30)
+    assert s.at(25) == (0.6, 0.3)
+    assert s.at(30) == (MASS, 0.0)
+    assert DriftSchedule(revert=None).at(10_000) == (DriftSchedule().mass, DriftSchedule().wind_x)
