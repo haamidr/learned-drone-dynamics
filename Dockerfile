@@ -16,8 +16,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# CPU-only torch is ~5x smaller than the default CUDA build
-RUN pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cpu
+# CPU-only torch is ~5x smaller than the default CUDA build. PyPI stays the main index and
+# the PyTorch index is only an extra source: with --index-url alone, pip also takes torch's
+# dependencies from the PyTorch mirror, whose typing-extensions wheel has broken metadata.
+RUN pip install torch==2.14.1+cpu --extra-index-url https://download.pytorch.org/whl/cpu
 COPY requirements-api.txt .
 RUN pip install -r requirements-api.txt
 
