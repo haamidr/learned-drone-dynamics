@@ -133,6 +133,16 @@ docker run -p 8000:8000 -v "$PWD/models/current:/app/models/current:ro" drone-dy
 
 The image installs only `requirements-api.txt` plus CPU-only torch (no MLflow).
 
+### Checking a running API
+
+```bash
+python -m src.check_api                      # default http://localhost:8000
+python -m src.check_api --wind 0.5           # true drone in 0.5 N wind: the nominal model should FAIL
+```
+
+Sends 200 realistic states to `/predict`, compares each answer with the simulator, checks that
+bad input gets HTTP 422, and reports response times. Prints PASS/FAIL and exits 1 on failure.
+
 ## Drift detection and automatic retraining
 
 ```bash
@@ -173,6 +183,7 @@ one: `python -m src.export_model W0-nominal`.
 | `src/compare.py` | evaluate saved models side by side on identical test flights |
 | `src/export_model.py` | copy a model from MLflow into a plain folder for serving |
 | `src/api.py` | FastAPI `/predict`, `/health`, `/reload` |
+| `src/check_api.py` | check a running API against the simulator |
 | `src/drift.py` | drift stream, detection, automatic retraining and promotion |
 | `Dockerfile`, `requirements-api.txt` | API container |
 | `tests/` | simulator, model, training, API and drift tests |
