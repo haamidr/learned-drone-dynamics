@@ -22,27 +22,39 @@ class Normalizer(nn.Module):
         return x * self.std + self.mean
 
 
+N_POS = 2  # px, pz come first in the state vector
+
+
 class DynamicsMLP(nn.Module):
-    """Predicts x_next = x + delta(x, u). The network learns the normalized delta."""
+    """Predicts x_next = x + delta(x, u). The network learns the normalized delta.
+
+    The physics does not depend on where the drone is, so positions are dropped from the
+    network input: delta = f(vx, vz, phi, omega, u). This makes the model exactly
+    translation-invariant and stops position drift from pushing inputs out of range.
+    """
 
     def __init__(self, state_dim=6, input_dim=2, hidden_size=128, num_layers=3):
         super().__init__()
-        layers, d = [], state_dim + input_dim
+        layers, d = [], state_dim - N_POS + input_dim
         for _ in range(num_layers):
             layers += [nn.Linear(d, hidden_size), nn.Tanh()]
             d = hidden_size
         layers.append(nn.Linear(d, state_dim))
         self.net = nn.Sequential(*layers)
-        self.in_norm = Normalizer(state_dim + input_dim)
+        self.in_norm = Normalizer(state_dim - N_POS + input_dim)
         self.out_norm = Normalizer(state_dim)
 
+    @staticmethod
+    def _inputs(states, thrusts):
+        return torch.cat([states[..., N_POS:], thrusts], dim=-1)
+
     def fit_normalizers(self, states, thrusts, next_states):
-        self.in_norm.fit(torch.cat([states, thrusts], dim=-1))
+        self.in_norm.fit(self._inputs(states, thrusts))
         self.out_norm.fit(next_states - states)
 
     def forward_normalized(self, states, thrusts):
         """Normalized delta prediction; used for the training loss."""
-        return self.net(self.in_norm.normalize(torch.cat([states, thrusts], dim=-1)))
+        return self.net(self.in_norm.normalize(self._inputs(states, thrusts)))
 
     def forward(self, states, thrusts):
         """Predicted next state in physical units."""

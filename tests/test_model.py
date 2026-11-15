@@ -1,0 +1,37 @@
+import torch
+
+from src.model import DynamicsMLP, LinearDynamics, Normalizer
+
+
+def test_normalizer_round_trip():
+    data = torch.randn(100, 4) * torch.tensor([1.0, 10.0, 0.1, 5.0]) + 3.0
+    norm = Normalizer(4)
+    norm.fit(data)
+    z = norm.normalize(data)
+    torch.testing.assert_close(z.mean(0), torch.zeros(4), atol=1e-5, rtol=0)
+    torch.testing.assert_close(z.std(0), torch.ones(4), atol=1e-5, rtol=0)
+    torch.testing.assert_close(norm.denormalize(z), data)
+
+
+def test_mlp_output_shape():
+    model = DynamicsMLP(hidden_size=16, num_layers=2)
+    out = model(torch.randn(7, 6), torch.randn(7, 2))
+    assert out.shape == (7, 6)
+
+
+def test_mlp_is_translation_invariant():
+    """Shifting the start position should shift the prediction by exactly the same amount."""
+    torch.manual_seed(0)
+    model = DynamicsMLP(hidden_size=16, num_layers=2)
+    x, u = torch.randn(5, 6), torch.randn(5, 2)
+    shift = torch.tensor([100.0, -50.0, 0, 0, 0, 0])
+    torch.testing.assert_close(model(x + shift, u), model(x, u) + shift)
+
+
+def test_linear_baseline_recovers_linear_system():
+    torch.manual_seed(0)
+    W_true = torch.randn(9, 6) * 0.1
+    X, U = torch.randn(500, 6), torch.randn(500, 2)
+    Y = X + torch.cat([X, U, torch.ones(500, 1)], -1) @ W_true
+    model = LinearDynamics().fit(X, U, Y)
+    torch.testing.assert_close(model.W, W_true, atol=1e-4, rtol=0)
