@@ -1,4 +1,5 @@
-numpy
-torch
-mlflow
-pytest
+numpy==2.2.6
+torch==2.14.1
+mlflow==3.18.0
+matplotlib==3.10.9
+pytest==9.2.0

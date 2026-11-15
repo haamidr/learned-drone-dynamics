@@ -8,7 +8,7 @@ import mlflow
 import numpy as np
 import torch
 
-from src.generate_data import HOVER, THRUST_HIGH, THRUST_LOW
+from src.controller import hover_controller
 from src.model import DynamicsMLP
 from src.simulator import step
 
@@ -30,20 +30,6 @@ def load_data(path, val_frac, seed):
 @torch.no_grad()
 def one_step_mse(model, X, U, Y):
     return torch.mean((model(X, U) - Y) ** 2).item()
-
-
-def hover_controller(x, rng, noise=0.05):
-    """Simple PD controller that keeps the true drone near level hover, plus thrust noise.
-
-    It only exists so long test trajectories stay inside the training distribution;
-    without it the open-loop drone tips over within ~50 steps.
-    """
-    _, _, vx, vz, phi, omega = x
-    phi_ref = np.clip(0.1 * vx, -0.3, 0.3)  # lean against horizontal drift
-    total = 2 * HOVER - 0.5 * vz
-    diff = -0.5 * (phi - phi_ref) - 0.25 * omega  # u_right - u_left
-    u = np.array([total - diff, total + diff]) / 2 + rng.normal(0.0, noise, size=2)
-    return np.clip(u, THRUST_LOW, THRUST_HIGH)
 
 
 @torch.no_grad()

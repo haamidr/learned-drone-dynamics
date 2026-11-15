@@ -1,6 +1,17 @@
 import numpy as np
 
-def dynamics(x, u, mass=0.5, inertia=0.005, arm=0.1, wind=(0.0, 0.0), g=9.81):
+# physical parameters: the single source of truth for every other module
+MASS = 0.5      # kg
+INERTIA = 0.005 # kg m^2
+ARM = 0.1       # m, motor distance from center
+G = 9.81        # m/s^2
+DT = 0.05       # s, simulation time step
+HOVER = MASS * G / 2  # thrust per motor that balances gravity
+
+STATE_NAMES = ["px", "pz", "vx", "vz", "phi", "omega"]
+
+
+def dynamics(x, u, mass=MASS, inertia=INERTIA, arm=ARM, wind=(0.0, 0.0), g=G):
     # state x = [px, pz, vx, vz, phi, omega], input u = [thrust_left, thrust_right]
     _, _, vx, vz, phi, omega = x
     total = u[0] + u[1]
@@ -9,7 +20,8 @@ def dynamics(x, u, mass=0.5, inertia=0.005, arm=0.1, wind=(0.0, 0.0), g=9.81):
     alpha = (u[1] - u[0]) * arm / inertia
     return np.array([vx, vz, ax, az, omega, alpha])
 
-def step(x, u, dt=0.05, **params):
+
+def step(x, u, dt=DT, **params):
     # one RK4 step
     k1 = dynamics(x, u, **params)
     k2 = dynamics(x + dt / 2 * k1, u, **params)

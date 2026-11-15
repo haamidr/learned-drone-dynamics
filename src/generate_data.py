@@ -4,18 +4,15 @@ from pathlib import Path
 
 import numpy as np
 
-from src.simulator import step
-
-MASS, G = 0.5, 9.81
-HOVER = MASS * G / 2  # thrust per motor that balances gravity
+from src.controller import THRUST_HIGH, THRUST_LOW
+from src.simulator import DT, step
 
 # sampling ranges for state x = [px, pz, vx, vz, phi, omega]
 STATE_LOW = np.array([-5.0, 0.0, -3.0, -3.0, -0.6, -3.0])
 STATE_HIGH = np.array([5.0, 10.0, 3.0, 3.0, 0.6, 3.0])
-THRUST_LOW, THRUST_HIGH = 0.5 * HOVER, 1.5 * HOVER
 
 
-def generate(n_samples, seed=0, dt=0.05):
+def generate(n_samples, seed=0, dt=DT):
     rng = np.random.default_rng(seed)
     X = rng.uniform(STATE_LOW, STATE_HIGH, size=(n_samples, 6))
     U = rng.uniform(THRUST_LOW, THRUST_HIGH, size=(n_samples, 2))
@@ -32,7 +29,7 @@ def main():
 
     X, U, Y = generate(args.n, seed=args.seed)
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    np.savez(args.out, states=X, thrusts=U, next_states=Y, dt=0.05)
+    np.savez(args.out, states=X, thrusts=U, next_states=Y, dt=DT)
     print(f"saved {args.n} samples to {args.out}")
 
 
