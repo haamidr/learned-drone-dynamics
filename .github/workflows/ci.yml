@@ -86,7 +86,7 @@ jobs:
         if: always()
         run: docker logs drone-api | tail -50
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: live-monitor-plot
