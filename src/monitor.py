@@ -13,9 +13,16 @@ threshold (mean + k std) unless the model folder's meta.json already has `drift_
 `patience` blocks in a row above it raise an alarm; `patience` blocks in a row below clear it.
 
 Every scored transition can be appended to a JSON-lines log (TRAFFIC_LOG), which is what
-src.autoretrain retrains from.
+src.autoretrain retrains from. A background thread writes it, so requests never wait for
+the disk, and rotates it to <log>.1 when it reaches `max_bytes` (one old file is kept).
+
+The monitor is state inside one process: run the API with a single worker (uvicorn's
+default). Several workers would each calibrate their own threshold and write overlapping
+`n` values to the same log.
 """
 import json
+import os
+import queue
 import threading
 import time
 from collections import OrderedDict, deque
@@ -26,14 +33,69 @@ import numpy as np
 LATENCY_BUCKETS = (0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 1.0)
 
 
+class TrafficLog:
+    """JSON-lines log written by a background thread; rotates to <path>.1 at max_bytes."""
+
+    def __init__(self, path, max_bytes=100 * 2**20, max_queue=100_000):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.max_bytes = max_bytes
+        self.q = queue.Queue(maxsize=max_queue)
+        self.dropped = 0          # records lost because the writer fell max_queue behind
+        self.written_n = 0        # `n` of the last record on disk
+        self.rotations = 0
+        self.thread = threading.Thread(target=self._run, name="traffic-log", daemon=True)
+        self.thread.start()
+
+    def put(self, rec):
+        try:
+            self.q.put_nowait(rec)
+        except queue.Full:
+            self.dropped += 1
+
+    def flush(self):
+        """Block until everything queued so far is on disk."""
+        self.q.join()
+
+    def close(self):
+        self.q.put(None)
+        self.thread.join(timeout=10)
+
+    def _rotate(self, f):
+        f.close()
+        try:
+            os.replace(self.path, self.path.with_name(self.path.name + ".1"))
+            self.rotations += 1
+        except OSError:  # e.g. a reader has it open on Windows; try again after the next write
+            pass
+        return self.path.open("a")
+
+    def _run(self):
+        f = self.path.open("a")
+        try:
+            while True:
+                rec = self.q.get()
+                try:
+                    if rec is None:
+                        return
+                    f.write(json.dumps(rec) + "\n")
+                    if self.q.empty():
+                        f.flush()
+                        self.written_n = rec["n"]
+                        if f.tell() >= self.max_bytes:
+                            f = self._rotate(f)
+                finally:
+                    self.q.task_done()
+        finally:
+            f.close()
+
+
 class LiveMonitor:
     def __init__(self, block=100, ref_blocks=20, k_std=4.0, patience=3, max_flights=1000,
-                 log_path=None, history=2000):
+                 log_path=None, history=2000, log_max_bytes=100 * 2**20):
         self.block, self.ref_blocks, self.k_std, self.patience = block, ref_blocks, k_std, patience
         self.max_flights = max_flights
-        self.log_path = Path(log_path) if log_path else None
-        if self.log_path:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.log = TrafficLog(log_path, log_max_bytes) if log_path else None
         self.lock = threading.Lock()
         self.pending = OrderedDict()   # flight_id -> last (state, thrusts, wind, prediction)
         self.block_scores = []         # per-transition scores of the block being filled
@@ -87,12 +149,11 @@ class LiveMonitor:
         score = float(np.mean(err ** 2))
         self.n_observed += 1
         self.block_scores.append(score)
-        if self.log_path:
-            rec = {"n": self.n_observed, "t": round(time.time(), 3), "flight_id": flight_id,
-                   "model": self.model_name, "state": p_state, "thrusts": p_thrusts,
-                   "wind": p_wind, "next_state": observed, "score": score}
-            with self.log_path.open("a") as f:
-                f.write(json.dumps(rec) + "\n")
+        if self.log:  # only queued here; the writer thread does the disk I/O
+            self.log.put({"n": self.n_observed, "t": round(time.time(), 3), "flight_id": flight_id,
+                          "model": self.model_name, "state": p_state, "thrusts": p_thrusts,
+                          "wind": p_wind, "prediction": p_pred, "next_state": observed,
+                          "score": score})
         if len(self.block_scores) >= self.block:
             self._finish_block(float(np.mean(self.block_scores)))
             self.block_scores.clear()
@@ -128,6 +189,8 @@ class LiveMonitor:
                 "blocks_above_threshold": self.above, "alarms": self.alarms,
                 "alarm_at_observation": self.alarm_at, "n_predictions": self.n_predictions,
                 "n_observed": self.n_observed, "model": self.model_name, "reloads": self.reloads,
+                "n_logged": self.log.written_n if self.log else None,
+                "log_dropped": self.log.dropped if self.log else None,
                 "calibration": f"{len(self.ref)}/{self.ref_blocks} blocks" if self.threshold is None
                                else "done",
                 "settings": {"block": self.block, "ref_blocks": self.ref_blocks,
@@ -163,6 +226,9 @@ class LiveMonitor:
                 "# HELP drone_model_reloads_total Successful /reload calls.",
                 "# TYPE drone_model_reloads_total counter",
                 f"drone_model_reloads_total {self.reloads}",
+                "# HELP drone_traffic_log_dropped_total Records not logged because the writer fell behind.",
+                "# TYPE drone_traffic_log_dropped_total counter",
+                f"drone_traffic_log_dropped_total {self.log.dropped if self.log else 0}",
                 "# HELP drone_model_info Model being served.",
                 "# TYPE drone_model_info gauge",
                 f'drone_model_info{{run_name="{name}"}} 1',

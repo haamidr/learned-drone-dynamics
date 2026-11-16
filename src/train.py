@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from src.evaluate import log_evaluation, one_step_mse
-from src.model import build_model
+from src.model import build_model, load_weights
 
 EXPERIMENT = "learned-drone-dynamics"
 
@@ -113,7 +113,7 @@ def load_model(run_id):
     path = Path(mlflow.artifacts.download_artifacts(run_id=run_id, artifact_path="model"))
     cfg = json.loads((path / "config.json").read_text())
     model = build_model(cfg)
-    model.load_state_dict(torch.load(path / "model.pt"))
+    load_weights(model, path / "model.pt")
     return model.eval(), cfg
 
 
@@ -259,6 +259,7 @@ def main():
                                "model": "mlp-history",
                                "n_train": traj[1].shape[0] * traj[1].shape[1]})
             fit_history(model, traj, traj_val, cfg)
+            model.fit_default_context(*traj[:2])
             log_evaluation(model)
             save_model(model, cfg)
         return

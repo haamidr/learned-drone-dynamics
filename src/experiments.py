@@ -10,6 +10,10 @@ seed changes the train/val split, weight init and batch order. Runs are named
 "<experiment>-s<seed>" in MLflow. All runs are evaluated on the same test flights (10-step
 warmup, so history models can observe; others ignore it) and summarised as mean +- std
 over seeds.
+
+Final numbers use their own test flights (TEST_SEED). The flights every training run logs
+(evaluate.VAL_SEED) were used to make design choices such as multistep_weight, so they
+are validation data, not a test set.
 """
 import argparse
 import subprocess
@@ -30,6 +34,9 @@ DATASETS = {
     "wind_mixed_1k":  ("data/wind_mixed_1k.npz", ["--n-traj", "1000", "--wind-max", "1.0", "0.0"]),
     "wind_0.5_small": ("data/wind_0.5_small.npz",
                        ["--n", "0", "--n-traj", "20", "--wind", "0.5", "0.0", "--seed", "7"]),
+    "mass_wind_noisy": ("data/mass_wind_noisy.npz",
+                        ["--n", "0", "--n-traj", "2000", "--mass-range", "0.4", "0.7",
+                         "--wind-max", "1.0", "0.0", "--sensor-noise", "--seed", "3"]),
 }
 
 # name: (kind, data, config or base experiment, description)
@@ -48,9 +55,22 @@ EXPERIMENTS = {
                       "nominal model fine-tuned on 20 flights at 0.5 N"),
     "scratch-0.5N":  ("train", "wind_0.5_small", "configs/experiments/scratch_small.json",
                       "trained from scratch on the same 20 flights"),
+    "mixed-mass-wind": ("train", "mass_wind_noisy", "configs/experiments/nominal.json",
+                        "random mass 0.4-0.7 kg and wind, noisy sensors, model not told either"),
+    "adaptive":      ("train", "mass_wind_noisy", "configs/experiments/history.json",
+                      "random mass and wind, noisy sensors, both inferred from last 10 steps"),
 }
 
-WINDS = (0.0, 0.5, 1.0)
+TEST_SEED = 2027  # never used for any design choice
+# test conditions: column label -> rollout settings
+CONDITIONS = {
+    "0 N": dict(),
+    "0.5 N": dict(wind=0.5),
+    "1 N": dict(wind=1.0),
+    "0.3 N, 0.6 kg": dict(wind=0.3, mass=0.6),               # where the drift stream ends
+    "0 N, wide starts": dict(start="wide"),                   # training-range starts + noise
+    "1.5 N": dict(wind=1.5),                                  # outside every training range
+}
 HORIZONS = (20, 50)
 WARMUP = 10
 
@@ -101,10 +121,12 @@ def evaluate_run(run_id):
     """Position error (m) at each wind and horizon on the shared test flights."""
     model, _ = load_model(run_id)
     out = {}
-    for w in WINDS:
-        pos, _ = rollout_metrics(*rollout(model, wind=(w, 0.0), warmup=WARMUP))
+    for name, c in CONDITIONS.items():
+        sim = {k: v for k, v in c.items() if k != "wind"}
+        pos, _ = rollout_metrics(*rollout(model, wind=(c.get("wind", 0.0), 0.0), warmup=WARMUP,
+                                          seed=TEST_SEED, **sim))
         for h in HORIZONS:
-            out[(w, h)] = float(pos[h])
+            out[(name, h)] = float(pos[h])
     return out
 
 
@@ -116,15 +138,19 @@ def fmt(vals):
 
 
 def summary(exps, seeds, out_path):
-    cols = [(w, h) for w in WINDS for h in HORIZONS]
+    cols = [(name, h) for name in CONDITIONS for h in HORIZONS]
+    label = lambda name, h: f"{name} @ {h * DT:g} s"
     lines = [
         f"# Experiment results ({date.today().isoformat()})",
         "",
         f"Position error in **cm**, mean ± std over seeds {list(seeds)} (n = runs found).",
-        f"Same 50 test flights for every model, {WARMUP}-step warmup. Columns: true sideways",
-        "wind / prediction horizon. Regenerate with `python -m src.experiments summary`.",
+        f"Same 50 test flights for every model (seed {TEST_SEED}, not used for any design",
+        f"choice), {WARMUP}-step warmup. Columns: true sideways wind (mass 0.5 kg unless given)",
+        "/ prediction horizon. *Wide starts*: start states and thrust noise as wide as in the",
+        "training flights (the other columns start near hover). *1.5 N*: stronger wind than",
+        "any training data. Regenerate with `python -m src.experiments summary`.",
         "",
-        "| experiment | n | " + " | ".join(f"{w:g} N @ {h * DT:g} s" for w, h in cols) + " |",
+        "| experiment | n | " + " | ".join(label(*c) for c in cols) + " |",
         "|---|---|" + "---|" * len(cols),
     ]
     per_seed = {}
@@ -142,8 +168,8 @@ def summary(exps, seeds, out_path):
         lines.append(f"| {exp} | {len(results)} | " + " | ".join(cells) + " |")
     lines += ["", "Per-seed values (cm), for checking how much single runs vary:", ""]
     for exp, results in per_seed.items():
-        vals = "; ".join(f"{w:g} N @ {h * DT:g} s: " + ", ".join(f"{r[(w, h)] * 100:.2f}" for r in results)
-                         for w, h in cols)
+        vals = "; ".join(f"{label(*c)}: " + ", ".join(f"{r[c] * 100:.2f}" for r in results)
+                         for c in cols)
         lines.append(f"- **{exp}**: {vals}")
     lines += ["", "Experiments:", ""] + [f"- **{e}**: {EXPERIMENTS[e][3]}" for e in per_seed]
     text = "\n".join(lines) + "\n"

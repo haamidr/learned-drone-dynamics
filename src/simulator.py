@@ -10,6 +10,10 @@ HOVER = MASS * G / 2  # thrust per motor that balances gravity
 
 STATE_NAMES = ["px", "pz", "vx", "vz", "phi", "omega"]
 
+# sensor noise std on observed [px, pz, vx, vz, phi, omega] (drift stream, live traffic,
+# and optionally training data)
+SENSOR_NOISE = np.array([0.005, 0.005, 0.01, 0.01, 0.002, 0.01])
+
 
 def dynamics(x, u, mass=MASS, inertia=INERTIA, arm=ARM, wind=(0.0, 0.0), g=G):
     # state x = [px, pz, vx, vz, phi, omega], input u = [thrust_left, thrust_right]

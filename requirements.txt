@@ -1,4 +1,6 @@
-numpy==2.2.6
+# Everything: training, experiments, tests and the API. The API image uses
+# requirements-api.txt alone, so its pins (fastapi, uvicorn, pydantic) are shared from there.
+-r requirements-api.txt
 torch==2.14.1
 mlflow==3.18.0
 matplotlib==3.10.9

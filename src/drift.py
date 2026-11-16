@@ -15,13 +15,14 @@ raise an alarm. The monitor first checks its pool of every model it has served: 
 them fits the flights that raised the alarm (score under the threshold), it switches back
 to that model at once (conditions returned to something seen before). Otherwise it collects
 `collect` fresh flights, fine-tunes a copy of the model on them, and promotes it only if it
-beats the current model on held-out flights; the new model joins the pool.
+is clearly better than the current model on held-out flights (under the threshold, or
+`min_gain` lower error); the new model joins the pool.
 
 Why a pool and not "replay" (mixing old data into retraining): the model is not told the
 conditions, so trained on both regimes it averages them and is wrong for both. Measured:
 replay gave 66 cm error at 1 s on drifted physics and 19 cm on normal physics, versus
 0.7 cm and 0.11 cm for the specialised models.
-Promotion writes the model atomically to the model folder (and optionally calls the API's
+Promotion swaps the model folder in so that a complete model is always readable (src.model_store) (and optionally calls the API's
 /reload). The threshold stays fixed: the goal of retraining is to get back to the noise floor.
 
 Everything is logged to one MLflow run (scores, alarms, retrains as nested runs, a plot),
@@ -30,7 +31,7 @@ and the stream itself is saved as the drifted dataset (data/drift_stream.npz).
 import argparse
 import copy
 import json
-import shutil
+import os
 import urllib.request
 from collections import deque
 from dataclasses import asdict, dataclass
@@ -47,12 +48,11 @@ import torch
 
 from src.controller import fly
 from src.evaluate import rollout, rollout_metrics
-from src.model import build_model
-from src.simulator import MASS
-from src.train import EXPERIMENT, fit, save_model, set_seed
+from src.model import build_model, load_weights, predict_flight
+from src.model_store import open_model_dir, staging_dir, swap_in
+from src.simulator import MASS, SENSOR_NOISE
+from src.train import EXPERIMENT, fit, fit_history, save_model, set_seed
 
-# sensor noise std on observed [px, pz, vx, vz, phi, omega]
-SENSOR_NOISE = np.array([0.005, 0.005, 0.01, 0.01, 0.002, 0.01])
 FLIGHT_STEPS = 100
 
 
@@ -82,9 +82,9 @@ def simulate_flight(rng, mass, wind_x, sensor_noise=SENSOR_NOISE):
 
 @torch.no_grad()
 def flight_score(model, S, A):
-    S_t, A_t = torch.as_tensor(S, dtype=torch.float32), torch.as_tensor(A, dtype=torch.float32)
-    pred = model(S_t[:-1], A_t)
-    return ((pred - S_t[1:]) / model.out_norm.std).pow(2).mean().item()
+    """Mean squared one-step error in delta-std units, predicting as the live API does."""
+    pred = predict_flight(model, S, A)
+    return ((pred - torch.as_tensor(S[1:], dtype=torch.float32)) / model.out_norm.std).pow(2).mean().item()
 
 
 def as_training_data(flights):
@@ -97,34 +97,54 @@ def as_training_data(flights):
     return one_step, (S, A, W)
 
 
+def finetune(model, train_flights, val_flights, cfg):
+    """Fine-tune `model` in place on lists of (S, A) flights (history models on windows)."""
+    train, traj = as_training_data(train_flights)
+    val, traj_val = as_training_data(val_flights)
+    if model.history_len:
+        fit_history(model, traj, traj_val, cfg)
+    else:
+        fit(model, train, val, traj, cfg)
+    return model.eval()
+
+
 def load_dir(model_dir):
-    model_dir = Path(model_dir)
+    return open_model_dir(model_dir, _load_dir)
+
+
+def _load_dir(model_dir):
     cfg = json.loads((model_dir / "config.json").read_text())
     model = build_model(cfg)
-    if model.history_len or model.context_dim:
-        raise ValueError("the drift monitor works with plain single-step models")
-    model.load_state_dict(torch.load(model_dir / "model.pt", weights_only=True))
+    if model.context_dim and not model.history_len:
+        raise ValueError("the drift monitor cannot serve wind-input models (the wind is unknown)")
+    load_weights(model, model_dir / "model.pt")
     meta_path = model_dir / "meta.json"
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
     return model.eval(), cfg, meta
 
 
 def promote(model, cfg, out_dir, meta):
-    """Atomically replace the served model folder."""
-    out_dir = Path(out_dir)
-    tmp = out_dir.with_name(out_dir.name + ".tmp")
-    shutil.rmtree(tmp, ignore_errors=True)
-    tmp.mkdir(parents=True)
+    """Replace the served model folder; readers always find a complete model (src.model_store)."""
+    tmp = staging_dir(out_dir)
     torch.save(model.state_dict(), tmp / "model.pt")
     (tmp / "config.json").write_text(json.dumps(cfg, indent=2))
     (tmp / "meta.json").write_text(json.dumps(meta, indent=2))
-    shutil.rmtree(out_dir, ignore_errors=True)
-    tmp.rename(out_dir)
+    swap_in(tmp, out_dir)
+
+
+def should_promote(cand, curr, threshold, min_gain=0.2):
+    """Promote a retrained model only if it is clearly better than the served one: back
+    under the threshold, or at least `min_gain` (relative) lower error. Small differences on
+    a few held-out flights are noise and would make every retrain a promotion."""
+    return cand < curr and (cand <= threshold or cand <= (1.0 - min_gain) * curr)
 
 
 def notify_api(api_url):
+    """POST /reload; sends RELOAD_TOKEN from the environment if it is set."""
+    token = os.environ.get("RELOAD_TOKEN")
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
-        req = urllib.request.Request(api_url.rstrip("/") + "/reload", method="POST")
+        req = urllib.request.Request(api_url.rstrip("/") + "/reload", method="POST", headers=headers)
         with urllib.request.urlopen(req, timeout=10) as r:
             return r.status == 200
     except OSError as e:
@@ -173,6 +193,8 @@ def main():
     p.add_argument("--val-flights", type=int, default=2)
     p.add_argument("--ft-epochs", type=int, default=150)
     p.add_argument("--ft-lr", type=float, default=1e-4)
+    p.add_argument("--min-gain", type=float, default=0.2,
+                   help="a retrained model above the threshold must cut the error by this fraction")
     p.add_argument("--no-revert", action="store_true", help="drift never reverts")
     p.add_argument("--no-pool", action="store_true",
                    help="always retrain on alarm, never switch back to a stored model")
@@ -225,16 +247,14 @@ def main():
                 collecting = None
                 flights = list(recent)
                 train_fl, val_fl = flights[:-args.val_flights], flights[-args.val_flights:]
-                train, traj = as_training_data(train_fl)
-                val, _ = as_training_data(val_fl)
                 candidate = copy.deepcopy(model)
                 with mlflow.start_run(run_name=f"retrain-flight{f}", nested=True):
                     mlflow.log_params({**ft_cfg, "trigger_flight": alarms[-1], "n_flights": len(train_fl)})
-                    fit(candidate, train, val, traj, ft_cfg)
+                    finetune(candidate, train_fl, val_fl, ft_cfg)
                     cand = np.mean([flight_score(candidate, *fl) for fl in val_fl])
                     curr = np.mean([flight_score(model, *fl) for fl in val_fl])
                     mlflow.log_metrics({"val_score_candidate": cand, "val_score_current": curr})
-                    accepted = cand < curr
+                    accepted = should_promote(cand, curr, threshold, args.min_gain)
                     mlflow.log_param("promoted", accepted)
                     if accepted:
                         save_model(candidate, ft_cfg)

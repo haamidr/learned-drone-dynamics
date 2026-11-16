@@ -8,9 +8,11 @@ import numpy as np
 import torch
 
 from src.controller import fly
+from src.generate_data import TRAJ_NOISE, TRAJ_START_HIGH, TRAJ_START_LOW
 from src.simulator import DT, STATE_NAMES
 
 HORIZONS = (20, 50, 100)
+VAL_SEED = 123  # rollout flights used during development (and logged by every training run)
 WIND_SWEEP = (0.25, 0.5, 1.0)  # horizontal wind forces (N) every model is also tested at
 
 
@@ -20,7 +22,8 @@ def one_step_mse(model, X, U, Y, W=None):
 
 
 @torch.no_grad()
-def rollout(model, n_rollouts=50, horizon=100, seed=123, wind=(0.0, 0.0), warmup=None, **sim):
+def rollout(model, n_rollouts=50, horizon=100, seed=VAL_SEED, wind=(0.0, 0.0), warmup=None,
+            start="mild", **sim):
     """Open-loop multi-step prediction.
 
     The true drone flies `warmup + horizon` steps under `hover_controller` in a constant
@@ -28,6 +31,9 @@ def rollout(model, n_rollouts=50, horizon=100, seed=123, wind=(0.0, 0.0), warmup
     reads them; a wind-input model is told the true wind; others ignore it). From the end of
     the warmup, the recorded thrusts are replayed to the model, which only ever sees its own
     predictions. warmup defaults to the model's history length (0 for plain models).
+    start="mild": flights start near hover with the evaluation thrust noise (0.05 N);
+    start="wide": they start anywhere in the training trajectories' range, with the training
+    thrust noise (0.15 N), i.e. the harder end of what the models were trained on.
     Extra keyword arguments (e.g. mass=0.6) change the true drone's physics.
     Returns true and predicted states over the horizon, both shaped (n_rollouts, horizon+1, 6).
     """
@@ -39,8 +45,12 @@ def rollout(model, n_rollouts=50, horizon=100, seed=123, wind=(0.0, 0.0), warmup
     pred = np.zeros_like(true)
     wind_t = torch.tensor([wind], dtype=torch.float32)
     for r in range(n_rollouts):
-        x0 = np.array([0.0, 5.0, *rng.uniform(-0.5, 0.5, 2), *rng.uniform(-0.1, 0.1, 2)])
-        states, thrusts = fly(x0, warmup + horizon, rng, wind=wind, **sim)
+        if start == "wide":
+            x0 = rng.uniform(TRAJ_START_LOW, TRAJ_START_HIGH)
+            states, thrusts = fly(x0, warmup + horizon, rng, TRAJ_NOISE, wind=wind, **sim)
+        else:
+            x0 = np.array([0.0, 5.0, *rng.uniform(-0.5, 0.5, 2), *rng.uniform(-0.1, 0.1, 2)])
+            states, thrusts = fly(x0, warmup + horizon, rng, wind=wind, **sim)
         K = model.history_len
         hist_S = torch.tensor(states[warmup - K : warmup + 1], dtype=torch.float32)[None]
         hist_A = torch.tensor(thrusts[warmup - K : warmup], dtype=torch.float32)[None]

@@ -75,6 +75,7 @@ def test_traffic_log_round_trip_to_training_chunks(tmp_path):
     mon.set_model("m", STD)
     feed(mon, "a", [0.0] * 12)
     feed(mon, "b", [0.0] * 7)
+    mon.log.flush()
     recs = read_log(log)
     assert len(recs) == 19 and recs[0]["flight_id"] == "a"
     flights = to_flights(recs, chunk=5)
@@ -117,6 +118,7 @@ def test_api_monitor_and_metrics(client):
     assert m["n_predictions"] == 7 and m["n_observed"] == 5
     assert m["status"] == "ok" and m["threshold"] == pytest.approx(0.0, abs=1e-9)
     assert len(m["recent_blocks"]) == 2
+    client.app.state.monitor.log.flush()
     assert len(client.log.read_text().splitlines()) == 5
 
     text = client.get("/metrics").text
@@ -142,6 +144,7 @@ def test_retrainer_score_matches_api_score(client):
     for _ in range(3):
         r = client.post("/predict", json={"state": state, "thrusts": [2.45, 2.45], "flight_id": "f"})
         state = (np.array(r.json()["next_state"]) + rng.normal(0, 0.01, 6)).tolist()  # noisy observation
+    client.app.state.monitor.log.flush()
     recs = read_log(client.log)
     torch.testing.assert_close(score_records(client.app.state.loaded.model, recs),
                                float(np.mean([r["score"] for r in recs])), rtol=1e-4, atol=0)

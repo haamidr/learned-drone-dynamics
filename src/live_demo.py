@@ -2,6 +2,7 @@
 
     python -m src.live_demo                    # starts from models/current
     python -m src.live_demo --flights 150 --port 8010
+    python -m src.live_demo --source models/adaptive --plot data/live_monitor_adaptive.png --log data/traffic_adaptive.jsonl
 
 Copies models/current to models/live (fresh pool, fresh traffic log), starts the API on
 `--port` with monitoring and the traffic log switched on, starts src.autoretrain against
@@ -36,9 +37,11 @@ def main():
     p.add_argument("--flights", type=int, default=150)
     p.add_argument("--pause", type=float, default=0.5)
     p.add_argument("--no-revert", action="store_true")
+    p.add_argument("--plot", default="data/live_monitor.png")
+    p.add_argument("--log", default="data/traffic.jsonl", help="traffic log (overwritten)")
     args = p.parse_args()
 
-    live, pool, log = Path("models/live"), Path("models/live-pool"), Path("data/traffic.jsonl")
+    live, pool, log = Path("models/live"), Path("models/live-pool"), Path(args.log)
     for d in (live, pool):
         shutil.rmtree(d, ignore_errors=True)
     shutil.copytree(args.source, live)
@@ -58,7 +61,7 @@ def main():
                                        "--model-dir", str(live)]))
         time.sleep(3)  # let the retrainer load before traffic starts
         cmd = [py, "-m", "src.traffic", "--url", url, "--flights", str(args.flights),
-               "--pause", str(args.pause)] + (["--no-revert"] if args.no_revert else [])
+               "--pause", str(args.pause), "--plot", args.plot] + (["--no-revert"] if args.no_revert else [])
         subprocess.run(cmd, check=True)
     finally:
         for proc in reversed(procs):

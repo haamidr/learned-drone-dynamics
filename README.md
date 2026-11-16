@@ -78,6 +78,19 @@ python -m src.generate_data --n-traj 1000 --wind-max 1.0 0.0 --out data/wind_mix
 python -m src.train --config <config with history_len 10, latent_dim 4> --data data/wind_mixed_1k.npz
 ```
 
+The same model can infer the mass too, if the data varies it. The `adaptive` experiment
+trains on 2000 flights with random mass and wind and with sensor noise on every observation
+(as in live traffic):
+
+```bash
+python -m src.generate_data --n 0 --n-traj 2000 --mass-range 0.4 0.7 --wind-max 1.0 0.0     --sensor-noise --seed 3 --out data/mass_wind_noisy.npz
+python -m src.train --config configs/experiments/history.json --data data/mass_wind_noisy.npz
+```
+
+Before K steps of a flight have been seen, the model uses a *default context*: the average
+latent over the training windows. `src.model.predict_flight` is the one rule for this,
+shared by the API, the drift monitor and the retrainer, so they all score a model the same way.
+
 ## Evaluation
 
 Every run logs:
@@ -97,7 +110,7 @@ To compare saved models on identical test flights (all get the same 10-step warm
 all start predicting from the same states):
 
 ```bash
-python -m src.compare W0-nominal W2b-wind-input-1k H1-history --warmup 10
+python -m src.compare nominal-s0 wind-input-s0 history-s0 --warmup 10
 ```
 
 ## Reproducing all experiments
@@ -112,45 +125,60 @@ python -m src.experiments run all --seeds 0 1 2      # ~1 h on a laptop CPU; ski
 python -m src.experiments summary --seeds 0 1 2      # writes results/experiments.md
 ```
 
-Results over 3 seeds are in [results/experiments.md](results/experiments.md). Main findings
-(position error at 1 s, mean ± std):
+Results over 3 seeds are in [results/experiments.md](results/experiments.md). They are
+measured on their own test flights (seed 2027). The rollouts every training run logs (seed
+123) were used for design choices such as `multistep_weight`, so they serve as validation
+only. Main findings (position error at 1 s, mean ± std):
 
 - Wind breaks the nominal model in proportion to the force: 50 cm at 0.5 N, 100 cm at 1 N.
-- Training on mixed wind without telling the model the wind does not help (33 cm at 0.5 N)
-  and hurts with no wind (9.3 cm vs 0.11 cm).
-- Giving the true wind as input (0.14-0.16 cm) and inferring it from the last 10 steps
-  (0.16-0.28 cm) both fix it. The two are statistically tied: their seed ranges overlap at
-  every wind and horizon. The history model needs no wind sensor.
+- Training on mixed wind without telling the model the wind does not help (31 cm at 0.5 N)
+  and hurts with no wind (10 cm vs 0.12 cm).
+- Giving the true wind as input (0.14-0.15 cm) and inferring it from the last 10 steps
+  (0.15-0.30 cm) both fix it. The two are indistinguishable at n = 3 seeds (their per-seed
+  ranges overlap or touch at every wind and horizon). The history model needs no wind sensor.
+- Neither knows about mass: at the drift stream's end state (0.6 kg, 0.3 N) both are off by
+  ~90 cm. The **adaptive** model (history model trained with random mass 0.4-0.7 kg as well
+  as wind, on noisy observations) gets 1.3 cm there. Its price is accuracy in nominal
+  conditions: 0.8 cm vs 0.12 cm. A plain MLP trained on the same varied data
+  (`mixed-mass-wind`) averages the conditions and is poor everywhere (14-67 cm).
 - Fine-tuning on 20 windy flights beats training from scratch on them by about 9x at 1 s
-  (0.12 vs 1.12 cm) and 11x at 2.5 s (2.5 vs 28.8 cm), consistently across seeds.
+  (0.12 vs 1.12 cm) and 11x at 2.5 s (2.5 vs 27.6 cm), on every seed.
+- Harder test conditions: with start states and thrust noise as wide
+  as in training, the nominal model stays good (0.19 cm); at 1.5 N, stronger than any
+  training wind, wind-input and history models degrade but do not break (0.9 and 2.8 cm,
+  against 150 cm for the nominal model).
 
 ## Serving: `/predict` API
 
-Export a trained model from MLflow into a plain folder, then serve it:
+Export a trained model from MLflow into a plain folder, then serve it (`nominal-s0` is
+the run made by `python -m src.experiments run nominal --seeds 0`; any run name or id works):
 
 ```bash
-python -m src.export_model W0-nominal          # writes models/current/{model.pt, config.json, meta.json}
+python -m src.export_model nominal-s0          # writes models/current/{model.pt, config.json, meta.json}
 uvicorn src.api:app --port 8000                # docs at http://127.0.0.1:8000/docs
 ```
 
 ```bash
 curl -X POST localhost:8000/predict -H "Content-Type: application/json"      -d '{"state": [0, 5, 0.3, -0.2, 0.1, 0.2], "thrusts": [2.3, 2.6]}'
-# {"next_state": [...6 values...], "state_names": ["px", ...], "dt": 0.05, "model_run": "W0-nominal"}
+# {"next_state": [...6 values...], "state_names": ["px", ...], "dt": 0.05, "model_run": "nominal-s0"}
 ```
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /predict` | `state` (6 numbers), `thrusts` (2); `wind` (2) only for wind-input models. Bad shapes or NaN give HTTP 422 |
+| `POST /predict` | `state` (6 numbers), `thrusts` (2); `wind` (2) only for wind-input models. Bad shapes or NaN give HTTP 422, as does a wind component the model never saw vary in training (e.g. `wz` for models trained with `--wind-max 1.0 0.0`) |
 | `GET /health` | which model is loaded |
 | `POST /reload` | re-read `MODEL_DIR` (used after automatic retraining); keeps the old model if the new one fails to load |
 
-The API serves single-step models only (plain or wind-input); history models need a window of
-past steps. `MODEL_DIR` selects the folder (default `models/current`).
+`MODEL_DIR` selects the folder (default `models/current`). History models are served too:
+send the same `flight_id` on every step of a flight and the API keeps that flight's last
+steps (across `/reload`s) and feeds the last K to the model; the response's `history_steps`
+says whether it used them (K) or the default context (0: the first K steps of a flight, or
+no `flight_id`).
 
 ### Docker
 
 ```bash
-python -m src.export_model W0-nominal          # the image bakes in models/current
+python -m src.export_model nominal-s0          # the image bakes in models/current
 docker build -t drone-dynamics-api .
 docker run -p 8000:8000 drone-dynamics-api
 # serve another model without rebuilding:
@@ -186,9 +214,15 @@ keep the drift). For each flight the monitor scores the served model's one-step 
    flights (score under the threshold), switch back to it immediately: no data collection,
    no retraining. This is what happens when conditions return to something seen before.
 4. **Retrain** (only if no stored model fits): collect 10 fresh flights, fine-tune a copy of the
-   model on 8, compare with the current model on the other 2, and promote only if it is better.
-5. **Promote**: write the new model atomically to `--out-dir` (default: the model folder) and,
-   with `--api-url`, call `/reload` so the API serves it immediately.
+   model on 8, compare with the current model on the other 2, and promote only if it is clearly
+   better: back under the threshold, or at least 20% lower error (`--min-gain`). Smaller gains
+   on two flights are within noise.
+5. **Promote**: swap the new model into `--out-dir` (default: the model folder) and, with
+   `--api-url`, call `/reload` so the API serves it immediately. A folder cannot be replaced
+   atomically on every OS, so `src/model_store.py` swaps it with two renames
+   (`<dir>` → `<dir>.old`, `<dir>.tmp` → `<dir>`), and readers fall back to `<dir>.old` while
+   a swap is in progress. A complete model is always readable, even if the promoter crashes
+   between the renames.
 
 Everything goes to one MLflow run (`drift-monitor`, with each retrain as a nested run and a
 `drift_monitor.png` plot). The flights are saved as the drifted dataset `data/drift_stream.npz`.
@@ -210,7 +244,7 @@ collecting data, then promotes a retrained nominal model that is 8x less accurat
 original (0.94 vs 0.11 cm at 1 s), because it learned from only 8 noisy flights.
 
 `--model-dir models/current` replaces the served model on promotion. To restore the nominal
-one: `python -m src.export_model W0-nominal`.
+one: `python -m src.export_model nominal-s0`.
 
 ## Live monitoring of API traffic
 
@@ -255,20 +289,66 @@ docker run -p 8000:8000 -v "$PWD/models:/app/models" -v "$PWD/data:/app/data"   
 
 The retrainer (`src.autoretrain`) does what `src.drift` does on an alarm (switch to a stored
 model from the pool in `models/live-pool/` if one fits, otherwise collect 10 blocks, fine-tune,
-promote only if better on 2 held-out flights), logs each retrain to MLflow as
-`live-retrain-<time>`, and writes the threshold into the promoted model's `meta.json`.
+promote only if clearly better on 2 held-out flights), logs each retrain to MLflow as
+`live-retrain-<time>`, and writes the threshold into the promoted model's `meta.json`. It
+follows the traffic log incrementally (only new lines are read on each poll).
+
+Operational notes:
+
+- **One worker.** The monitor and the per-flight histories live in the API process. Run
+  uvicorn with one worker (its default, and what the Docker image does); several workers
+  would each calibrate their own threshold and write overlapping `n` values to the log.
+- **Traffic log.** Written by a background thread, so `/predict` never waits for the disk,
+  and rotated to `traffic.jsonl.1` at `TRAFFIC_LOG_MAX_MB` (default 100; one old file kept).
+  Records that could not be queued are counted in `drone_traffic_log_dropped_total`.
+- **Security.** This is a demo service. Set `RELOAD_TOKEN` on anything others can reach:
+  `/reload` then needs `Authorization: Bearer <token>` (the retrainer sends it from its own
+  environment). Any client that sends a `flight_id` feeds the data retraining learns from,
+  and the promotion check uses that same traffic, so do not expose `/predict` to untrusted
+  clients while `src.autoretrain` runs.
 
 Result of `python -m src.live_demo` (150 flights, 15,150 predictions, ~2 min;
-plot in `data/live_monitor.png`):
+plot in `data/live_monitor.png`). Exact flight numbers vary a little between runs, because
+retraining competes with the traffic for the CPU:
 
 | flight | what happened |
 |---|---|
 | 0-19 | API calibrates: threshold 0.0166 (nominal scores ~0.012) |
 | 37 | alarm (drift began at 30); no stored model fits, collect 10 flights |
-| 68 | first retrain promoted and reloaded; score 0.18 -> 0.07, still above the threshold because the physics kept drifting while it collected and trained |
-| 71 | second alarm; collect again |
-| 94 | second retrain (drift finished at 80) promoted: back under the threshold (~0.014) |
-| 117 | conditions back to nominal at 115, alarm at 117; the original model fits, switched back at once with no retraining |
+| 73 | first retrain promoted and reloaded (held-out score 0.047 -> 0.016) |
+| 75 | alarm again (score 0.10): the physics kept drifting while it collected and trained, so the new model was already out of date |
+| 106 | second retrain (drift finished at 80) promoted: back under the threshold (~0.012) |
+| 117 | conditions back to nominal at 115, alarm at 117; the original model fits, switched back at flight 118 with no retraining |
+
+### Adaptive model instead of retraining
+
+The same traffic against the `adaptive` history model (`python -m src.live_demo --source
+models/adaptive --plot data/live_monitor_adaptive.png --log data/traffic_adaptive.jsonl`,
+after `python -m src.export_model adaptive-s0 --out models/adaptive`): **0 alarms, 0
+retrains, 0 model changes**. It infers mass and wind from each flight's last 10 steps, so
+the drift is just another condition it has learned.
+
+The two runs' monitor scores are in different units (each model's own delta std), so
+`src.compare_live` compares them on one physical scale, the one-step velocity error (the
+API now logs each prediction):
+
+```bash
+python -m src.compare_live data/traffic.jsonl data/traffic_adaptive.jsonl     --labels "plain + retraining" "adaptive history model" --plot data/live_compare.png
+```
+
+| velocity error per step (mm/s) | nominal (0-29) | drifting (30-79) | drifted (80-114) | reverted (115-149) | model changes |
+|---|---|---|---|---|---|
+| plain model + automatic retraining | 19.7 | 54.0 | 58.5 | 31.6 | 3 |
+| adaptive history model | 27.4 | 22.7 | 22.9 | 27.5 | 0 |
+
+![Live comparison](results/live_compare.png)
+
+Sensor noise alone puts the floor at about 20 mm/s, which the plain model reaches in
+nominal conditions. The trade-off: the specialised plain model is ~40% better while
+conditions are the ones it was trained for, and up to ~4x worse while they drift, with
+alarms, retrains and lag. The adaptive model never matches the specialist on its home
+ground, but it is never bad either. Retraining remains the fallback for conditions outside its
+training range.
 
 The API never stopped answering: retraining runs in its own process and `/reload` swaps the
 model between requests.
@@ -291,7 +371,7 @@ model between requests.
 | `src/simulator.py` | physical constants, dynamics, RK4 step |
 | `src/controller.py` | PD hover controller and `fly()` helper |
 | `src/generate_data.py` | uniform samples + controller trajectories → `data/nominal.npz` |
-| `src/model.py` | MLP, normalization, linear baseline |
+| `src/model.py` | MLP, normalization, linear baseline, history model, `predict_flight` |
 | `src/train.py` | training (one-step + multi-step loss) and MLflow logging |
 | `src/evaluate.py` | one-step and rollout metrics, plots |
 | `src/baseline.py` | linear baseline run |
@@ -307,6 +387,8 @@ model between requests.
 | `src/traffic.py` | simulated drones calling the API, with drifting physics |
 | `src/autoretrain.py` | watch the API's monitor, retrain from logged traffic, reload |
 | `src/live_demo.py` | run API + retrainer + traffic together |
+| `src/compare_live.py` | compare live-demo runs on one physical error scale |
+| `src/model_store.py` | swap a served model folder so a complete model is always readable |
 | `.github/workflows/ci.yml`, `configs/ci.json` | CI: tests, image build, checks on the running container |
 | `Dockerfile`, `requirements-api.txt` | API container |
 | `tests/` | simulator, model, training, API, drift and live-monitor tests |

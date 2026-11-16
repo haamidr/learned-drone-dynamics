@@ -138,6 +138,9 @@ class HistoryDynamics(nn.Module):
         )
         self.dyn = DynamicsMLP(hidden_size=hidden_size, num_layers=num_layers,
                                context_dim=latent_dim)
+        # context used before K steps of a flight have been observed: the average latent
+        # over the training windows (set by fit_default_context after training)
+        self.register_buffer("default_context", torch.zeros(latent_dim))
 
     @property
     def out_norm(self):
@@ -161,11 +164,52 @@ class HistoryDynamics(nn.Module):
         feats = self.hist_norm.normalize(history_features(hist_states, hist_thrusts))
         return self.encoder(feats.flatten(1))
 
+    @torch.no_grad()
+    def fit_default_context(self, S, A):
+        """Mean latent over every K-step window of trajectories S (N, T+1, 6), A (N, T, 2)."""
+        K = self.history_len
+        hs = S.unfold(1, K + 1, 1)[:, : A.shape[1] - K + 1].permute(0, 1, 3, 2).reshape(-1, K + 1, S.shape[-1])
+        ha = A.unfold(1, K, 1)[:, : A.shape[1] - K + 1].permute(0, 1, 3, 2).reshape(-1, K, A.shape[-1])
+        self.default_context.copy_(torch.cat([self.make_context(hs[i : i + 4096], ha[i : i + 4096])
+                                              for i in range(0, len(hs), 4096)]).mean(0))
+
     def forward_normalized(self, states, thrusts, context):
         return self.dyn.forward_normalized(states, thrusts, context)
 
     def forward(self, states, thrusts, context):
         return self.dyn(states, thrusts, context)
+
+
+@torch.no_grad()
+def predict_flight(model, S, A):
+    """One-step predictions along one observed flight, as a live service would make them.
+
+    S (T+1, 6), A (T, 2) -> (T, 6), where row t predicts S[t+1] from S[t] and A[t]. A history
+    model uses the K steps observed before t (S[t-K..t], A[t-K..t-1]) and its default context
+    while fewer than K steps exist. The API, the drift monitor and the retrainer all score
+    models with this rule, so their numbers agree.
+    """
+    S, A = torch.as_tensor(S, dtype=torch.float32), torch.as_tensor(A, dtype=torch.float32)
+    K, T = model.history_len, A.shape[0]
+    if not K:
+        if model.context_dim:
+            raise ValueError("wind-input models need the true wind, which a live flight does not give")
+        return model(S[:-1], A)
+    ctx = model.default_context.expand(T, -1).clone()
+    if T > K:
+        hs = S.unfold(0, K + 1, 1)[: T - K].permute(0, 2, 1)  # windows S[t-K..t], t = K..T-1
+        ha = A.unfold(0, K, 1)[: T - K].permute(0, 2, 1)
+        ctx[K:] = model.make_context(hs, ha)
+    return model(S[:-1], A, ctx)
+
+
+def load_weights(model, path):
+    """load_state_dict that accepts history models saved before default_context existed."""
+    missing, unexpected = model.load_state_dict(torch.load(path, weights_only=True), strict=False)
+    if unexpected or any(not k.endswith("default_context") for k in missing):
+        raise RuntimeError(f"weights in {path} do not fit the model: missing {missing}, "
+                           f"unexpected {unexpected}")
+    return model
 
 
 def build_model(cfg):

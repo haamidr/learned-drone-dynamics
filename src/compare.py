@@ -3,7 +3,7 @@
 Every model gets the same `--warmup` steps of flight before predicting, so a history model
 can observe them and all models start predicting from the same states.
 
-    python -m src.compare W0-nominal W2-mixed-wind+input H1-history --warmup 10
+    python -m src.compare nominal-s0 wind-input-s0 history-s0 --warmup 10
 """
 import argparse
 

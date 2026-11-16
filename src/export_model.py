@@ -1,9 +1,10 @@
 """Copy a trained model out of MLflow into a plain folder the API (or Docker image) can load.
 
-    python -m src.export_model W0-nominal --out models/current
+    python -m src.export_model nominal-s0 --out models/current
 
-The folder gets model.pt, config.json and meta.json (which run it came from). Writing to a
-temporary folder first and swapping it in means a running API never sees a half-written model.
+The folder gets model.pt, config.json and meta.json (which run it came from). It is written
+to a temporary folder and swapped in (src.model_store), so a running API never reads a
+half-written model or finds none.
 """
 import argparse
 import json
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import mlflow
 
+from src.model_store import staging_dir, swap_in
 from src.train import EXPERIMENT
 
 
@@ -30,17 +32,13 @@ def resolve_run(run):
 def export(run, out="models/current"):
     run_id, run_name = resolve_run(run)
     src = Path(mlflow.artifacts.download_artifacts(run_id=run_id, artifact_path="model"))
-    out = Path(out)
-    tmp = out.with_name(out.name + ".tmp")
-    shutil.rmtree(tmp, ignore_errors=True)
-    tmp.mkdir(parents=True)
+    tmp = staging_dir(out)
     for f in ("model.pt", "config.json"):
         shutil.copy2(src / f, tmp / f)
     meta = {"run_id": run_id, "run_name": run_name,
             "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     (tmp / "meta.json").write_text(json.dumps(meta, indent=2))
-    shutil.rmtree(out, ignore_errors=True)
-    tmp.rename(out)
+    swap_in(tmp, out)
     return meta
 
 
