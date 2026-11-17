@@ -63,6 +63,8 @@ Config (`configs/train.json`):
 | `use_trajectories` | add trajectory transitions to the one-step training set |
 | `use_wind_input` | give the model the wind force as an extra input (needs data with varied wind) |
 | `history_len`, `latent_dim` | history model: infer hidden conditions from the last `history_len` steps (see below); 0 disables |
+| `physics_prior` | hybrid model: physics step + learned residual (see below) |
+| `residual_history` | hybrid history model: the encoder sees what the physics got wrong instead of raw state changes |
 | `multistep_horizon`, `multistep_weight` | extra loss from rolling the model forward on its own predictions; weight 0 disables. 0.01 beat 0, 0.1 and 1.0; at 1.0 it wrecks one-step accuracy |
 
 ### History model
@@ -90,6 +92,26 @@ python -m src.train --config configs/experiments/history.json --data data/mass_w
 Before K steps of a flight have been seen, the model uses a *default context*: the average
 latent over the training windows. `src.model.predict_flight` is the one rule for this,
 shared by the API, the drift monitor and the retrainer, so they all score a model the same way.
+
+### Hybrid model: physics + learned residual
+
+With `physics_prior: true` the network no longer predicts the whole step. A simplified
+physics model does (`src.model.physics_step`: one explicit Euler step with the nominal
+0.5 kg and no wind), and the network adds a correction for what it misses: integration
+error, extra mass, wind. The prior is deliberately not the simulator (RK4, true mass and
+wind); it stands for the rough first-principles model one would write down, and on its own
+it is 1.5 cm off at 1 s in still air and ~90 cm off in wind. Losses and monitoring scores
+stay in units of the whole one-step change, so hybrid and plain models are scored alike,
+and the API, monitor and retrainer serve hybrids unchanged.
+
+With `residual_history: true` the history encoder also leans on the physics: instead of how
+the state changed, it sees how far each observed step was from the physics prediction.
+Thrust-driven motion is removed, and wind or extra mass shows up directly as a steady
+offset.
+
+```bash
+python -m src.experiments run hybrid hybrid-residual --seeds 0 1 2
+```
 
 ## Evaluation
 
@@ -121,7 +143,7 @@ MLflow run records a fingerprint of its data file (`data_sha256`).
 
 ```bash
 python -m src.experiments list
-python -m src.experiments run all --seeds 0 1 2      # ~1 h on a laptop CPU; skips finished runs
+python -m src.experiments run all --seeds 0 1 2      # ~3 h on a laptop CPU; skips finished runs
 python -m src.experiments summary --seeds 0 1 2      # writes results/experiments.md
 ```
 
@@ -147,6 +169,19 @@ only. Main findings (position error at 1 s, mean ± std):
   as in training, the nominal model stays good (0.19 cm); at 1.5 N, stronger than any
   training wind, wind-input and history models degrade but do not break (0.9 and 2.8 cm,
   against 150 cm for the nominal model).
+- **Physics + learned residual** (`hybrid-residual`, same data as `adaptive`) is better
+  than `adaptive` everywhere inside the training range, and steadier across seeds: 0.60 vs
+  0.81 cm with no wind, 0.61 vs 0.89 cm at 1 N, 1.10 vs 1.33 cm at 0.6 kg / 0.3 N. It
+  narrows but does not close the gap to the nominal specialist in still air (0.12 cm).
+  The simplified physics alone gets 1.5 cm there, so the network does add accuracy.
+- The hope that physics would help **outside** the training range did not come true. At
+  1.5 N, `adaptive` is best (3.7 cm at 1 s), then `hybrid-residual` (5.6), then `hybrid`
+  without the residual history features (7.4). The prior has no wind in it, so a wind
+  stronger than any in training still has to come from the network. In the hybrid that
+  correction is the bulk of what the network outputs, and 1.5 N lies further outside its
+  training range there than in the adaptive model, where wind is a small part of the
+  whole step (a likely explanation, not tested). Feeding the encoder the physics residuals
+  recovered about half of the loss at 1 s.
 
 ## Serving: `/predict` API
 
@@ -333,13 +368,14 @@ The two runs' monitor scores are in different units (each model's own delta std)
 API now logs each prediction):
 
 ```bash
-python -m src.compare_live data/traffic.jsonl data/traffic_adaptive.jsonl     --labels "plain + retraining" "adaptive history model" --plot data/live_compare.png
+python -m src.compare_live data/traffic.jsonl data/traffic_adaptive.jsonl data/traffic_hybrid.jsonl     --labels "plain + retraining" "adaptive history model" "hybrid (physics + residual)"     --plot results/live_compare.png
 ```
 
 | velocity error per step (mm/s) | nominal (0-29) | drifting (30-79) | drifted (80-114) | reverted (115-149) | model changes |
 |---|---|---|---|---|---|
 | plain model + automatic retraining | 19.7 | 54.0 | 58.5 | 31.6 | 3 |
 | adaptive history model | 27.4 | 22.7 | 22.9 | 27.5 | 0 |
+| hybrid, physics + residual (`hybrid-residual-s0`) | 26.7 | 22.6 | 23.4 | 26.8 | 0 |
 
 ![Live comparison](results/live_compare.png)
 
@@ -349,6 +385,12 @@ conditions are the ones it was trained for, and up to ~4x worse while they drift
 alarms, retrains and lag. The adaptive model never matches the specialist on its home
 ground, but it is never bad either. Retraining remains the fallback for conditions outside its
 training range.
+
+The hybrid model (`models/hybrid`, same command with `--source models/hybrid --log
+data/traffic_hybrid.jsonl --plot data/live_monitor_hybrid.png`) also needed no alarm or
+retrain, and is tied with the adaptive model live (within 1 mm/s in every phase). Its
+offline advantage (15-30% lower position error after 1 s) is in multi-step rollouts, where
+small per-step errors add up; a single noisy step does not show it.
 
 The API never stopped answering: retraining runs in its own process and `/reload` swaps the
 model between requests.
@@ -371,7 +413,7 @@ model between requests.
 | `src/simulator.py` | physical constants, dynamics, RK4 step |
 | `src/controller.py` | PD hover controller and `fly()` helper |
 | `src/generate_data.py` | uniform samples + controller trajectories → `data/nominal.npz` |
-| `src/model.py` | MLP, normalization, linear baseline, history model, `predict_flight` |
+| `src/model.py` | MLP, normalization, linear and physics baselines, history and hybrid models, `predict_flight` |
 | `src/train.py` | training (one-step + multi-step loss) and MLflow logging |
 | `src/evaluate.py` | one-step and rollout metrics, plots |
 | `src/baseline.py` | linear baseline run |

@@ -203,7 +203,8 @@ def test_experiments_run_builds_commands_and_skips_finished(monkeypatch):
     monkeypatch.setattr(experiments.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
     monkeypatch.setattr(experiments, "find_run", lambda name: "id" if name == "nominal-s1" else None)
     experiments.run_one("nominal", 1)
-    assert calls == []  # already finished
+    experiments.run_one("physics", 1)
+    assert calls == []  # already finished / nothing to train
     experiments.run_one("adaptive", 2)
     cmd = calls[0]
     assert cmd[2:4] == ["src.train", "--config"] and "configs/experiments/history.json" in cmd

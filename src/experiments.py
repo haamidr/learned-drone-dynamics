@@ -25,6 +25,7 @@ import mlflow
 import numpy as np
 
 from src.evaluate import rollout, rollout_metrics
+from src.model import build_model
 from src.simulator import DT
 from src.train import EXPERIMENT, load_model
 
@@ -59,6 +60,12 @@ EXPERIMENTS = {
                         "random mass 0.4-0.7 kg and wind, noisy sensors, model not told either"),
     "adaptive":      ("train", "mass_wind_noisy", "configs/experiments/history.json",
                       "random mass and wind, noisy sensors, both inferred from last 10 steps"),
+    "physics":       ("physics", None, None,
+                      "simplified physics alone (Euler step, nominal mass, no wind); no training"),
+    "hybrid":        ("train", "mass_wind_noisy", "configs/experiments/hybrid.json",
+                      "physics + learned residual, mass and wind inferred from last 10 steps"),
+    "hybrid-residual": ("train", "mass_wind_noisy", "configs/experiments/hybrid_residual.json",
+                        "as hybrid, but the history encoder sees what the physics got wrong"),
 }
 
 TEST_SEED = 2027  # never used for any design choice
@@ -96,6 +103,8 @@ def ensure_data(key):
 
 
 def run_one(exp, seed):
+    if EXPERIMENTS[exp][0] == "physics":
+        return  # nothing to train
     name = run_name(exp, seed)
     if find_run(name):
         print(f"skip {name} (already finished)")
@@ -118,8 +127,11 @@ def run_one(exp, seed):
 
 
 def evaluate_run(run_id):
+    return evaluate_model(load_model(run_id)[0])
+
+
+def evaluate_model(model):
     """Position error (m) at each wind and horizon on the shared test flights."""
-    model, _ = load_model(run_id)
     out = {}
     for name, c in CONDITIONS.items():
         sim = {k: v for k, v in c.items() if k != "wind"}
@@ -156,7 +168,9 @@ def summary(exps, seeds, out_path):
     per_seed = {}
     for exp in exps:
         results = []
-        for s in seeds:
+        if EXPERIMENTS[exp][0] == "physics":  # deterministic and untrained: one evaluation
+            results.append(evaluate_model(build_model({"model_type": "physics"})))
+        for s in seeds if not results else []:
             rid = find_run(run_name(exp, s))
             if rid:
                 print(f"evaluating {run_name(exp, s)}", flush=True)
@@ -200,7 +214,7 @@ def main():
 
     if args.action == "list":
         for e, (kind, data, cfg, desc) in EXPERIMENTS.items():
-            print(f"{e:14s} {kind:9s} data={data:15s} {desc}")
+            print(f"{e:15s} {kind:9s} data={str(data):15s} {desc}")
     elif args.action == "run":
         for s in args.seeds:
             for e in exps:
