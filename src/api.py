@@ -76,6 +76,9 @@ class PredictResponse(BaseModel):
     dt: float
     model_run: str
     history_steps: int = Field(0, description="past steps of this flight the model used")
+    uncertainty: Optional[float] = Field(
+        None, description="ensemble models only: how much the members disagree, in one-step "
+                          "delta std units (RMS over states); high = conditions unlike training")
 
 
 class LoadedModel:
@@ -88,6 +91,7 @@ class LoadedModel:
         load_weights(model, model_dir / "model.pt")
         self.model = model.eval()
         self.history_len = model.history_len
+        self.ensemble = hasattr(model, "predict_with_uncertainty")
         self.needs_wind = model.context_dim > 0 and not model.history_len
         # wind components that never varied in training (e.g. wz with --wind-max 1.0 0.0):
         # their normalizer std is clamped to ~0, so any other value is amplified ~1e6 times
@@ -151,7 +155,8 @@ def make_monitor():
 
 
 def attach(monitor, loaded, reload=False):
-    monitor.set_model(loaded.name, loaded.delta_std, loaded.meta.get("drift_threshold"), reload)
+    monitor.set_model(loaded.name, loaded.delta_std, loaded.meta.get("drift_threshold"), reload,
+                      loaded.meta.get("uncertainty_threshold"))
 
 
 @asynccontextmanager
@@ -172,7 +177,7 @@ app = FastAPI(title="Learned drone dynamics", lifespan=lifespan)
 def health():
     loaded = app.state.loaded
     return {"status": "ok", "model": loaded.meta, "needs_wind": loaded.needs_wind,
-            "history_len": loaded.history_len}
+            "history_len": loaded.history_len, "ensemble": loaded.ensemble}
 
 
 @app.post("/predict", response_model=PredictResponse)
@@ -198,14 +203,18 @@ def predict(req: PredictRequest):
                 hs = torch.tensor([past[0] + [req.state]], dtype=torch.float32)
                 ha = torch.tensor([past[1]], dtype=torch.float32)
                 ctx, used = model.make_context(hs, ha), loaded.history_len
-            nxt = model(x, u, ctx)[0].tolist()
         else:
-            nxt = loaded.model(x, u, w)[0].tolist()
+            ctx = w
+        if loaded.ensemble:
+            mean, unc = loaded.model.predict_with_uncertainty(x, u, ctx)
+            nxt, uncertainty = mean[0].tolist(), float(unc[0])
+        else:
+            nxt, uncertainty = loaded.model(x, u, ctx)[0].tolist(), None
     app.state.histories.add(req.flight_id, req.state, req.thrusts)
     app.state.monitor.record(req.flight_id, req.state, req.thrusts, req.wind, nxt,
-                             time.perf_counter() - t0)
+                             time.perf_counter() - t0, uncertainty)
     return PredictResponse(next_state=nxt, state_names=STATE_NAMES, dt=DT, model_run=loaded.name,
-                           history_steps=used)
+                           history_steps=used, uncertainty=uncertainty)
 
 
 @app.post("/reload")

@@ -12,6 +12,15 @@ the same score as the offline monitor in src.drift. Scores are averaged over blo
 threshold (mean + k std) unless the model folder's meta.json already has `drift_threshold`.
 `patience` blocks in a row above it raise an alarm; `patience` blocks in a row below clear it.
 
+With an ensemble model the API also passes each prediction's uncertainty (how much the
+members disagree). That needs no observed outcome, so it is known the moment a request is
+answered, for every request, with or without a flight_id. Blocks of `block` predictions
+are averaged and calibrated the same way (or from meta.json `uncertainty_threshold`);
+`patience` blocks in a row above raise an "unfamiliar conditions" alarm, separate from
+the drift alarm. Unlike the drift threshold, this threshold belongs to the model and is
+replaced on /reload. The alarm only reports: retraining (src.autoretrain) reacts to the
+drift alarm, which says the model is wrong, not just unsure.
+
 Every scored transition can be appended to a JSON-lines log (TRAFFIC_LOG), which is what
 src.autoretrain retrains from. A background thread writes it, so requests never wait for
 the disk, and rotates it to <log>.1 when it reaches `max_bytes` (one old file is kept).
@@ -110,10 +119,17 @@ class LiveMonitor:
         self.model_name, self.std = "?", None
         self.latency_counts = [0] * (len(LATENCY_BUCKETS) + 1)
         self.latency_sum = 0.0
+        # ensemble uncertainty: same block / calibrate / patience logic, on every prediction
+        self.unc_block, self.unc_ref = [], []
+        self.unc_history = deque(maxlen=history)
+        self.unc_threshold = None
+        self.unc_above = self.unc_below = 0
+        self.unfamiliar = False
+        self.unc_alarms, self.unc_alarm_at = 0, None
 
     # ---- model changes -------------------------------------------------------------------
 
-    def set_model(self, name, delta_std, threshold=None, reload=False):
+    def set_model(self, name, delta_std, threshold=None, reload=False, unc_threshold=None):
         """Called on startup and on /reload. Pending predictions belong to the old model, so
         they are dropped; the threshold is kept (the goal is to get back to the noise floor)."""
         with self.lock:
@@ -124,16 +140,29 @@ class LiveMonitor:
             self.drift = False
             if threshold is not None and self.threshold is None:
                 self.threshold = float(threshold)
+            self.unc_block.clear()
+            self.unc_above = self.unc_below = 0
+            self.unfamiliar = False
+            # unlike the drift threshold this one belongs to the model: how much members
+            # disagree differs from one ensemble to the next (a fine-tuned one gets its own,
+            # src.drift.uncertainty_meta). Without one it is calibrated afresh.
+            self.unc_ref.clear()
+            self.unc_threshold = None if unc_threshold is None else float(unc_threshold)
             if reload:
                 self.reloads += 1
 
     # ---- traffic -------------------------------------------------------------------------
 
-    def record(self, flight_id, state, thrusts, wind, prediction, latency):
+    def record(self, flight_id, state, thrusts, wind, prediction, latency, uncertainty=None):
         with self.lock:
             self.n_predictions += 1
             self.latency_sum += latency
             self.latency_counts[np.searchsorted(LATENCY_BUCKETS, latency)] += 1
+            if uncertainty is not None:
+                self.unc_block.append(float(uncertainty))
+                if len(self.unc_block) >= self.block:
+                    self._finish_unc_block(float(np.mean(self.unc_block)))
+                    self.unc_block.clear()
             if flight_id is None:
                 return
             prev = self.pending.pop(flight_id, None)
@@ -174,6 +203,35 @@ class LiveMonitor:
         self.history.append({"n": self.n_observed, "score": score, "model": self.model_name,
                              "drift": self.drift})
 
+    def _finish_unc_block(self, value):
+        if self.unc_threshold is None:
+            self.unc_ref.append(value)
+            if len(self.unc_ref) >= self.ref_blocks:
+                self.unc_threshold = float(np.mean(self.unc_ref) + self.k_std * np.std(self.unc_ref))
+        elif value > self.unc_threshold:
+            self.unc_above, self.unc_below = self.unc_above + 1, 0
+            if self.unc_above >= self.patience and not self.unfamiliar:
+                self.unfamiliar = True
+                self.unc_alarms, self.unc_alarm_at = self.unc_alarms + 1, self.n_predictions
+        else:
+            self.unc_above, self.unc_below = 0, self.unc_below + 1
+            if self.unc_below >= self.patience:
+                self.unfamiliar = False
+        self.unc_history.append({"n": self.n_predictions, "uncertainty": value,
+                                 "threshold": self.unc_threshold,  # changes with the model
+                                 "model": self.model_name, "unfamiliar": self.unfamiliar})
+
+    def _unc_snapshot(self, last):
+        if not self.unc_history and not self.unc_ref and self.unc_threshold is None:
+            return None  # not an ensemble
+        blocks = list(self.unc_history)
+        return {"status": ("calibrating" if self.unc_threshold is None
+                           else "unfamiliar" if self.unfamiliar else "ok"),
+                "threshold": self.unc_threshold,
+                "last": blocks[-1]["uncertainty"] if blocks else None,
+                "alarms": self.unc_alarms, "alarm_at_prediction": self.unc_alarm_at,
+                "recent_blocks": blocks[-last:] if last else blocks}
+
     # ---- reporting -----------------------------------------------------------------------
 
     def status(self):
@@ -196,6 +254,7 @@ class LiveMonitor:
                 "settings": {"block": self.block, "ref_blocks": self.ref_blocks,
                              "k_std": self.k_std, "patience": self.patience},
                 "recent_blocks": list(self.history)[-last:] if last else list(self.history),
+                "uncertainty": self._unc_snapshot(last),
             }
 
     def prometheus(self):
@@ -203,6 +262,8 @@ class LiveMonitor:
         with self.lock:
             nan = float("nan")
             last = self.history[-1]["score"] if self.history else nan
+            unc = self.unc_history[-1]["uncertainty"] if self.unc_history else nan
+            unc_thr = self.unc_threshold if self.unc_threshold is not None else nan
             name = self.model_name.replace("\\", "\\\\").replace('"', '\\"')
             lines = [
                 "# HELP drone_predictions_total Predictions served.",
@@ -229,6 +290,18 @@ class LiveMonitor:
                 "# HELP drone_traffic_log_dropped_total Records not logged because the writer fell behind.",
                 "# TYPE drone_traffic_log_dropped_total counter",
                 f"drone_traffic_log_dropped_total {self.log.dropped if self.log else 0}",
+                "# HELP drone_prediction_uncertainty Mean ensemble uncertainty of the last block (NaN if none).",
+                "# TYPE drone_prediction_uncertainty gauge",
+                f"drone_prediction_uncertainty {unc}",
+                "# HELP drone_uncertainty_threshold Uncertainty alarm threshold (NaN while calibrating).",
+                "# TYPE drone_uncertainty_threshold gauge",
+                f"drone_uncertainty_threshold {unc_thr}",
+                "# HELP drone_unfamiliar_alarm 1 while the ensemble is unusually uncertain.",
+                "# TYPE drone_unfamiliar_alarm gauge",
+                f"drone_unfamiliar_alarm {int(self.unfamiliar)}",
+                "# HELP drone_unfamiliar_alarms_total Uncertainty alarms raised.",
+                "# TYPE drone_unfamiliar_alarms_total counter",
+                f"drone_unfamiliar_alarms_total {self.unc_alarms}",
                 "# HELP drone_model_info Model being served.",
                 "# TYPE drone_model_info gauge",
                 f'drone_model_info{{run_name="{name}"}} 1',

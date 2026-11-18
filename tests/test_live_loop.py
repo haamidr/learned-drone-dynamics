@@ -165,7 +165,7 @@ def test_retrainer_waits_for_the_log_then_collects_and_retrains(tmp_path):
     promote(model, FT, tmp_path / "live", {"run_name": "base"})
     log = tmp_path / "t.jsonl"
     r = Retrainer(tmp_path / "live", LogTail(log), collect=4, val_flights=1, ft_epochs=60,
-                  ft_lr=1e-3, log=lambda m: None)
+                  ft_lr=1e-3, settle=0, log=lambda m: None)
     r.step(snapshot(0, None, 1e-6))
     assert r.step(snapshot(1, 300, 1e-6)) == "waiting-for-log"  # alarm before its records are on disk
     n = send_traffic(log, model, nominal[:3])
@@ -176,6 +176,56 @@ def test_retrainer_waits_for_the_log_then_collects_and_retrains(tmp_path):
     assert r.step(snapshot(1, n, 1e-6)) == "promoted"
     assert r.current["version"] == 1 and (tmp_path / "live-pool" / "v1" / "model.pt").exists()
     assert json.loads((tmp_path / "live" / "meta.json").read_text())["run_name"].startswith("live-retrain")
+
+
+class FakeTail:
+    """The log is fully written up to `last_n`; no records needed (only the served model is
+    in the pool, so the pool check reads nothing)."""
+    def __init__(self, last_n=10**9):
+        self.last_n = last_n
+
+    def poll(self):
+        pass
+
+    def between(self, a, b):
+        return []
+
+
+def blocks_snapshot(scores, start=1000, block=100, threshold=0.1):
+    snap = snapshot(1, start, threshold, block)
+    snap["recent_blocks"] = [{"n": start + (i + 1) * block, "score": sc} for i, sc in enumerate(scores)]
+    return snap
+
+
+def settling_retrainer(tmp_path, **kw):
+    promote(fitted_model(flights(2, 0)), FT, tmp_path / "live", {"run_name": "base"})
+    r = Retrainer(tmp_path / "live", FakeTail(), settle=3, settle_tol=0.1, log=lambda m: None, **kw)
+    r.step(snapshot(0, None, 0.1))
+    assert r.step(blocks_snapshot([])) == "settling"
+    return r
+
+
+def test_retrainer_waits_for_the_drift_to_settle_before_collecting(tmp_path):
+    r = settling_retrainer(tmp_path)
+    ramp = [0.12, 0.13, 0.14, 0.15, 0.16, 0.17]
+    assert r.step(blocks_snapshot(ramp[:5])) is None  # fewer than 2 x settle blocks
+    assert r.step(blocks_snapshot(ramp)) is None  # still rising: 0.13 -> 0.16
+    plateau = ramp + [0.19, 0.18, 0.19, 0.185, 0.19, 0.18]
+    assert r.step(blocks_snapshot(plateau)) == "collecting"
+    assert r.collecting_from == 1000 + len(plateau) * 100  # fresh traffic only, not the ramp
+
+
+def test_retrainer_does_not_retrain_when_the_drift_went_away(tmp_path):
+    r = settling_retrainer(tmp_path)
+    assert r.step(blocks_snapshot([0.12, 0.11, 0.08, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07])) == "recovered"
+    assert r.collecting_from is None and r.settling_from is None
+
+
+def test_retrainer_goes_ahead_if_the_drift_never_settles(tmp_path):
+    r = settling_retrainer(tmp_path, settle_max=8)
+    rising = [0.12 * 1.1 ** i for i in range(8)]
+    assert r.step(blocks_snapshot(rising[:7])) is None
+    assert r.step(blocks_snapshot(rising)) == "collecting"
 
 
 # ---- drivers -----------------------------------------------------------------------------

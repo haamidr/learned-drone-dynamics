@@ -210,6 +210,110 @@ steps (across `/reload`s) and feeds the last K to the model; the response's `his
 says whether it used them (K) or the default context (0: the first K steps of a flight, or
 no `flight_id`).
 
+Ensembles are served the same way (see below); their responses also carry `uncertainty`.
+
+## Ensemble and uncertainty
+
+Five `hybrid-residual` runs that differ only in their seed, averaged: the prediction is the
+members' mean, and how much they disagree is the **uncertainty**. Where training data was
+dense the members agree; outside it each extrapolates its own way.
+
+```bash
+python -m src.experiments run hybrid-residual --seeds 0 1 2 3 4
+python -m src.ensemble hybrid-residual --seeds 0 1 2 3 4 --out models/ensemble
+python -m src.uncertainty models/ensemble       # -> results/uncertainty.md, results/uncertainty.png
+```
+
+`src.ensemble` also calibrates an alarm threshold and stores it in `meta.json`
+(`uncertainty_threshold`): the highest per-flight uncertainty among 300 noisy flights
+with mass and wind drawn across the training range (0.4-0.7 kg, |wind| <= 1 N). So "above
+the threshold" means "more uncertain than any flight like the training data". A tighter
+threshold does not work: uncertainty rises smoothly towards the edges of the range, and the
+99th percentile flagged 57% of flights at exactly 0.7 kg.
+
+Does it know when it is wrong? [results/uncertainty.md](results/uncertainty.md), 30 noisy
+flights per condition:
+
+| condition | in training range | uncertainty | rollout error @ 1 s (cm) | flights flagged |
+|---|---|---|---|---|
+| nominal / 0.5 N / 1 N | yes | 0.005-0.006 | 0.55-0.56 | 0% |
+| 0.7 kg / 0.6 kg + 0.3 N | yes | 0.005-0.007 | 1.0-1.2 | 0% |
+| 1.25 N | no | 0.007 | 1.5 | 70% |
+| 1.5 N / 2 N / 3 N | no | 0.009 / 0.021 / 0.088 | 5.3 / 23 / 90 | 100% |
+| 0.75 kg / 0.85 kg / 1 kg | no | 0.014 / 0.050 / 0.093 | 3.3 / 21 / 68 | 100% |
+| updraft 0.5 N / 1 N | no | 0.005 / 0.006 | 3.4 / 9.7 | 0% |
+
+![Uncertainty vs error](results/uncertainty.png)
+
+- Uncertainty follows the actual error: the correlation of their logs over 420 flights is
+  0.92, and the more conditions leave the training range, the larger both get.
+- Every case of too much wind or mass is caught, without false alarms inside the range.
+  Just past the edge (1.25 N, error still only 1.5 cm) it is caught on 70% of flights.
+- **Blind spot: updrafts.** The training data never had vertical wind, yet the ensemble is
+  confident there, and wrong by up to 10 cm at 1 s. In hover an upward push looks exactly
+  like a lighter drone, which the members did learn (down to 0.4 kg), so they agree on the
+  same wrong explanation. Disagreement only flags conditions that the members interpret
+  differently, not every condition that is new.
+
+Accuracy comes as a bonus: averaging is a little better than a single member (mean of
+seeds 0-2), mostly over longer horizons. At 1 s: 0.56 vs 0.60 cm in still air, 0.55 vs
+0.61 cm at 1 N. At 2.5 s: 7.4 vs 8.5 cm in still air, 10.3 vs 13.6 cm at 1 N (`ensemble` in
+[results/experiments.md](results/experiments.md)).
+
+### Uncertainty in the live loop
+
+The API returns `uncertainty` with every ensemble prediction, and the monitor runs a second
+alarm on it, next to the drift alarm: same blocks and patience, threshold from `meta.json`
+(or calibrated on the first blocks if there is none). It needs no observed outcome, so it
+covers every request, with or without `flight_id`, and works the moment a prediction is
+made. `/monitor` reports it under `uncertainty`, `/metrics` as
+`drone_prediction_uncertainty`, `drone_uncertainty_threshold`, `drone_unfamiliar_alarm` and
+`drone_unfamiliar_alarms_total`.
+
+The alarm only reports; retraining still reacts to the drift alarm, which says the model is
+wrong rather than unsure. Unlike the drift threshold, the uncertainty threshold belongs to
+the model: how much members disagree differs between ensembles. A retrained ensemble gets
+its own in `meta.json` (its parent's threshold, or the highest uncertainty on the flights it
+was fine-tuned on if that is higher), and `/reload` swaps it in. Members are fine-tuned in
+parallel threads, each on its own loss so they keep disagreeing: 2.5x faster than one after
+another.
+
+Live run with drift past the training range (2 N instead of 0.3 N), kept at 2 N to the end
+so the retrained model can be seen serving:
+
+```bash
+python -m src.live_demo --source models/ensemble --drift-wind 2.0 --no-revert --flights 220 --settle 5 --ft-lr 3e-3     --plot data/live_monitor_ensemble.png --log data/traffic_ensemble.jsonl
+```
+
+![Live monitor with uncertainty](results/live_monitor_ensemble.png)
+
+| flight | what happened |
+|---|---|
+| 0-63 | both alarms quiet, including the drift inside the training range (up to 1 N, flights 30-55): the model was still accurate |
+| 64 | both alarms at once (1.36 N); no stored model fits, wait for the drift to settle |
+| 85 | settled (score 0.173 -> 0.186 over 2 x 5 blocks); collect 10 blocks |
+| 189 | retrain promoted: held-out score 0.419 -> 0.055, under the drift threshold (0.091); new uncertainty threshold 0.0070 -> 0.035 |
+| 190-220 | score ~0.05, both alarms clear |
+
+What it shows:
+
+- **The uncertainty is the cleaner signal**: far smoother than the error score, and armed from
+  the first request (threshold from `meta.json`) while the drift alarm spent 20 flights
+  calibrating. It did not fire earlier than the drift alarm, though.
+- **Fine-tuning made the ensemble accurate, not confident.** The error fell to below the
+  nominal level, but the members still disagree as much as before (~0.02, 4x nominal), so the
+  retrained ensemble needs its own, much higher threshold (0.035, from the flights it was
+  tuned on). Kept at 0.007, the alarm would have stayed on for good. 8 flights at one
+  condition teach the members the same correction only partly.
+- **Learning rate.** With the default fine-tuning rate (1e-4, set for the plain model) the
+  retrain was rejected: 15% better on held-out flights, short of the 20% gain or the
+  threshold. Offline, on the same 10 blocks: 1e-3 gives 45%, 3e-3 gives 87%.
+- **Settling** (`--settle 5`) mattered less than the rate here. In an earlier run without it
+  the retrain used the ramp (1.4-1.8 N) and was rejected too, but that run also used 1e-4.
+- **Speed.** All 5 members fine-tune in 90-140 s while traffic runs (one after another, an
+  earlier run had not finished when the traffic ended). The retrain took most of the time
+  between flight 95 and 189 because it competes with the API and the traffic for the CPU.
+
 ### Docker
 
 ```bash
@@ -324,7 +428,15 @@ docker run -p 8000:8000 -v "$PWD/models:/app/models" -v "$PWD/data:/app/data"   
 
 The retrainer (`src.autoretrain`) does what `src.drift` does on an alarm (switch to a stored
 model from the pool in `models/live-pool/` if one fits, otherwise collect 10 blocks, fine-tune,
-promote only if clearly better on 2 held-out flights), logs each retrain to MLflow as
+promote only if clearly better on 2 held-out flights), optionally
+waiting for the drift to settle first (`--settle 5`: mean score of the last 5 blocks within
+10% of the 5 before, at most 45 blocks; if it settles back under the threshold, nothing is
+retrained). An alarm usually fires partway through a change, and a model fine-tuned on the
+ramp is out of date when it is done (flight 78 below). But the stale model serves while the
+retrainer waits, so it is off by default: on the run below, with a 50-flight ramp and 35
+drifted flights after it, waiting meant a bad model until flight 82 and a retrain that only
+finished after conditions had reverted. It pays off when a change ends in long stable
+conditions, as in the ensemble run above. It logs each retrain to MLflow as
 `live-retrain-<time>`, and writes the threshold into the promoted model's `meta.json`. It
 follows the traffic log incrementally (only new lines are read on each poll).
 
@@ -350,10 +462,10 @@ retraining competes with the traffic for the CPU:
 |---|---|
 | 0-19 | API calibrates: threshold 0.0166 (nominal scores ~0.012) |
 | 37 | alarm (drift began at 30); no stored model fits, collect 10 flights |
-| 73 | first retrain promoted and reloaded (held-out score 0.047 -> 0.016) |
-| 75 | alarm again (score 0.10): the physics kept drifting while it collected and trained, so the new model was already out of date |
-| 106 | second retrain (drift finished at 80) promoted: back under the threshold (~0.012) |
-| 117 | conditions back to nominal at 115, alarm at 117; the original model fits, switched back at flight 118 with no retraining |
+| 76 | first retrain promoted and reloaded (held-out score 0.047 -> 0.016) |
+| 78 | alarm again (score 0.13): the physics kept drifting while it collected and trained, so the new model was already out of date |
+| 109 | second retrain (drift finished at 80) promoted: back under the threshold (~0.012) |
+| 118 | conditions back to nominal at 115, alarm at 118; the original model fits, switched back at flight 119 with no retraining |
 
 ### Adaptive model instead of retraining
 
@@ -373,7 +485,7 @@ python -m src.compare_live data/traffic.jsonl data/traffic_adaptive.jsonl data/t
 
 | velocity error per step (mm/s) | nominal (0-29) | drifting (30-79) | drifted (80-114) | reverted (115-149) | model changes |
 |---|---|---|---|---|---|
-| plain model + automatic retraining | 19.7 | 54.0 | 58.5 | 31.6 | 3 |
+| plain model + automatic retraining | 19.7 | 56.6 | 61.1 | 35.0 | 3 |
 | adaptive history model | 27.4 | 22.7 | 22.9 | 27.5 | 0 |
 | hybrid, physics + residual (`hybrid-residual-s0`) | 26.7 | 22.6 | 23.4 | 26.8 | 0 |
 
@@ -430,6 +542,8 @@ model between requests.
 | `src/autoretrain.py` | watch the API's monitor, retrain from logged traffic, reload |
 | `src/live_demo.py` | run API + retrainer + traffic together |
 | `src/compare_live.py` | compare live-demo runs on one physical error scale |
+| `src/ensemble.py` | build an ensemble from finished runs, calibrate its uncertainty alarm |
+| `src/uncertainty.py`, `results/uncertainty.md` | does the ensemble's uncertainty track its error? |
 | `src/model_store.py` | swap a served model folder so a complete model is always readable |
 | `.github/workflows/ci.yml`, `configs/ci.json` | CI: tests, image build, checks on the running container |
 | `Dockerfile`, `requirements-api.txt` | API container |

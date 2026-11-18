@@ -1,4 +1,4 @@
-# Experiment results (2026-11-17)
+# Experiment results (2026-11-18)
 
 Position error in **cm**, mean ± std over seeds [0, 1, 2] (n = runs found).
 Same 50 test flights for every model (seed 2027, not used for any design
@@ -21,6 +21,7 @@ any training data. Regenerate with `python -m src.experiments summary`.
 | physics | 1 | 1.48 | 6.81 | 47.78 | 303.15 | 95.63 | 606.41 | 90.63 | 591.57 | 4.58 | 24.16 | 143.51 | 911.47 |
 | hybrid | 3 | 0.53 ± 0.08 | 7.69 ± 0.37 | 0.65 ± 0.08 | 9.76 ± 2.12 | 0.89 ± 0.04 | 13.16 ± 0.86 | 1.17 ± 0.17 | 31.16 ± 1.08 | 1.45 ± 0.11 | 22.76 ± 1.83 | 7.39 ± 0.37 | 51.21 ± 4.32 |
 | hybrid-residual | 3 | 0.60 ± 0.05 | 8.47 ± 0.43 | 0.58 ± 0.04 | 8.65 ± 0.93 | 0.61 ± 0.06 | 13.58 ± 7.00 | 1.10 ± 0.16 | 30.81 ± 1.38 | 1.24 ± 0.06 | 23.11 ± 1.44 | 5.63 ± 0.68 | 32.91 ± 11.64 |
+| ensemble | 1 | 0.56 | 7.43 | 0.55 | 7.48 | 0.55 | 10.31 | 1.02 | 31.36 | 1.21 | 21.45 | 5.34 | 26.31 |
 
 Per-seed values (cm), for checking how much single runs vary:
 
@@ -36,6 +37,7 @@ Per-seed values (cm), for checking how much single runs vary:
 - **physics**: 0 N @ 1 s: 1.48; 0 N @ 2.5 s: 6.81; 0.5 N @ 1 s: 47.78; 0.5 N @ 2.5 s: 303.15; 1 N @ 1 s: 95.63; 1 N @ 2.5 s: 606.41; 0.3 N, 0.6 kg @ 1 s: 90.63; 0.3 N, 0.6 kg @ 2.5 s: 591.57; 0 N, wide starts @ 1 s: 4.58; 0 N, wide starts @ 2.5 s: 24.16; 1.5 N @ 1 s: 143.51; 1.5 N @ 2.5 s: 911.47
 - **hybrid**: 0 N @ 1 s: 0.50, 0.62, 0.48; 0 N @ 2.5 s: 7.26, 7.94, 7.86; 0.5 N @ 1 s: 0.56, 0.70, 0.70; 0.5 N @ 2.5 s: 7.60, 9.85, 11.84; 1 N @ 1 s: 0.86, 0.87, 0.93; 1 N @ 2.5 s: 13.43, 12.20, 13.86; 0.3 N, 0.6 kg @ 1 s: 1.36, 1.07, 1.08; 0.3 N, 0.6 kg @ 2.5 s: 32.39, 30.39, 30.70; 0 N, wide starts @ 1 s: 1.36, 1.42, 1.57; 0 N, wide starts @ 2.5 s: 21.43, 22.00, 24.84; 1.5 N @ 1 s: 7.79, 7.07, 7.30; 1.5 N @ 2.5 s: 54.84, 46.44, 52.36
 - **hybrid-residual**: 0 N @ 1 s: 0.56, 0.66, 0.57; 0 N @ 2.5 s: 8.64, 7.98, 8.80; 0.5 N @ 1 s: 0.56, 0.63, 0.57; 0.5 N @ 2.5 s: 9.66, 7.84, 8.43; 1 N @ 1 s: 0.68, 0.61, 0.55; 1 N @ 2.5 s: 21.61, 8.80, 10.32; 0.3 N, 0.6 kg @ 1 s: 1.17, 1.22, 0.92; 0.3 N, 0.6 kg @ 2.5 s: 32.01, 31.12, 29.31; 0 N, wide starts @ 1 s: 1.28, 1.26, 1.17; 0 N, wide starts @ 2.5 s: 24.75, 22.52, 22.05; 1.5 N @ 1 s: 4.85, 6.01, 6.04; 1.5 N @ 2.5 s: 20.20, 35.50, 43.04
+- **ensemble**: 0 N @ 1 s: 0.56; 0 N @ 2.5 s: 7.43; 0.5 N @ 1 s: 0.55; 0.5 N @ 2.5 s: 7.48; 1 N @ 1 s: 0.55; 1 N @ 2.5 s: 10.31; 0.3 N, 0.6 kg @ 1 s: 1.02; 0.3 N, 0.6 kg @ 2.5 s: 31.36; 0 N, wide starts @ 1 s: 1.21; 0 N, wide starts @ 2.5 s: 21.45; 1.5 N @ 1 s: 5.34; 1.5 N @ 2.5 s: 26.31
 
 Experiments:
 
@@ -51,3 +53,4 @@ Experiments:
 - **physics**: simplified physics alone (Euler step, nominal mass, no wind); no training
 - **hybrid**: physics + learned residual, mass and wind inferred from last 10 steps
 - **hybrid-residual**: as hybrid, but the history encoder sees what the physics got wrong
+- **ensemble**: mean of the hybrid-residual runs with seeds 0-4

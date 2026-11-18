@@ -39,6 +39,11 @@ def main():
     p.add_argument("--no-revert", action="store_true")
     p.add_argument("--plot", default="data/live_monitor.png")
     p.add_argument("--log", default="data/traffic.jsonl", help="traffic log (overwritten)")
+    p.add_argument("--drift-mass", type=float, default=None, help="passed to src.traffic")
+    p.add_argument("--drift-wind", type=float, default=None, help="passed to src.traffic")
+    p.add_argument("--ft-lr", type=float, default=None, help="passed to src.autoretrain")
+    p.add_argument("--ft-epochs", type=int, default=None, help="passed to src.autoretrain")
+    p.add_argument("--settle", type=int, default=None, help="passed to src.autoretrain")
     args = p.parse_args()
 
     live, pool, log = Path("models/live"), Path("models/live-pool"), Path(args.log)
@@ -57,11 +62,17 @@ def main():
     try:
         wait_for(url + "/health")
         print(f"API up at {url} (monitor: {url}/monitor, metrics: {url}/metrics)", flush=True)
-        procs.append(subprocess.Popen([py, "-m", "src.autoretrain", "--url", url, "--log", str(log),
-                                       "--model-dir", str(live)]))
+        retrain = [py, "-m", "src.autoretrain", "--url", url, "--log", str(log), "--model-dir", str(live)]
+        for flag in ("ft_lr", "ft_epochs", "settle"):
+            if getattr(args, flag) is not None:
+                retrain += [f"--{flag.replace('_', '-')}", str(getattr(args, flag))]
+        procs.append(subprocess.Popen(retrain))
         time.sleep(3)  # let the retrainer load before traffic starts
         cmd = [py, "-m", "src.traffic", "--url", url, "--flights", str(args.flights),
                "--pause", str(args.pause), "--plot", args.plot] + (["--no-revert"] if args.no_revert else [])
+        for flag in ("drift_mass", "drift_wind"):
+            if getattr(args, flag) is not None:
+                cmd += [f"--{flag.replace('_', '-')}", str(getattr(args, flag))]
         subprocess.run(cmd, check=True)
     finally:
         for proc in reversed(procs):

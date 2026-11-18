@@ -117,7 +117,7 @@ def load_model(run_id):
     return model.eval(), cfg
 
 
-def fit(model, train, val, traj, cfg):
+def fit(model, train, val, traj, cfg, log=None):
     """Train `model` in place with the one-step (+ optional multi-step) loss, logging each epoch.
 
     Normalizers must already be set: fitted for a fresh model, kept as-is when fine-tuning.
@@ -162,7 +162,7 @@ def fit(model, train, val, traj, cfg):
         }
         if use_multistep:
             metrics["train_multistep_loss"] = tot_multi / n_batches
-        mlflow.log_metrics(metrics, step=epoch)
+        (log or mlflow.log_metrics)(metrics, step=epoch)
         print(f"epoch {epoch:3d}  " + "  ".join(f"{k} {v:.3e}" for k, v in metrics.items()))
 
 
@@ -196,7 +196,7 @@ def history_losses(model, S, A, horizon, batch_size, generator=None):
     return one_step, multi / horizon
 
 
-def fit_history(model, traj, traj_val, cfg):
+def fit_history(model, traj, traj_val, cfg, log=None):
     """Train a HistoryDynamics model on trajectory windows only (it needs a history per sample).
 
     Loss = one-step (teacher-forced) + multistep_weight * open-loop multi-step. An epoch is as
@@ -229,7 +229,7 @@ def fit_history(model, traj, traj_val, cfg):
         metrics = {"train_loss": tot_one / batches, "train_multistep_loss": tot_multi / batches,
                    "val_window_one_step": v_one.item(), "val_window_multistep": v_multi.item(),
                    "lr": lr}
-        mlflow.log_metrics(metrics, step=epoch)
+        (log or mlflow.log_metrics)(metrics, step=epoch)
         print(f"epoch {epoch:3d}  " + "  ".join(f"{k} {v:.3e}" for k, v in metrics.items()))
 
 

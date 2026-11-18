@@ -237,26 +237,82 @@ class HistoryDynamics(nn.Module):
         return self.dyn(states, thrusts, context)
 
 
+class EnsembleDynamics(nn.Module):
+    """Several models trained alike (different seeds); the prediction is their mean and
+    their disagreement is the uncertainty.
+
+    Members must share history_len. For history members the context is the members'
+    latents concatenated, so predict_flight, rollouts and the API use an ensemble exactly
+    like a single model. Members that need the true wind are not supported.
+    """
+
+    def __init__(self, members):
+        super().__init__()
+        self.members = nn.ModuleList(members)
+        lens = {m.history_len for m in members}
+        if len(lens) != 1:
+            raise ValueError(f"ensemble members need the same history_len, got {sorted(lens)}")
+        if any(m.context_dim and not m.history_len for m in members):
+            raise ValueError("wind-input models cannot be ensemble members")
+        self.history_len = lens.pop()
+        self.dims = [m.context_dim for m in members]
+        self.context_dim = sum(self.dims)
+
+    @property
+    def out_norm(self):
+        return self.members[0].out_norm
+
+    @property
+    def default_context(self):
+        return torch.cat([m.default_context for m in self.members], dim=-1)
+
+    def make_context(self, hist_states, hist_thrusts, wind=None):
+        if not self.history_len:
+            return None
+        return torch.cat([m.make_context(hist_states, hist_thrusts) for m in self.members], dim=-1)
+
+    def member_predictions(self, states, thrusts, context=None):
+        """(M, B, 6): every member's next-state prediction."""
+        ctxs = (torch.split(context, self.dims, dim=-1) if self.history_len
+                else [None] * len(self.members))
+        return torch.stack([m(states, thrusts, c) for m, c in zip(self.members, ctxs)])
+
+    def forward(self, states, thrusts, context=None):
+        return self.member_predictions(states, thrusts, context).mean(0)
+
+    def predict_with_uncertainty(self, states, thrusts, context=None):
+        """Mean prediction (B, 6) and uncertainty (B,): the members' std per state in units
+        of the one-step delta std, RMS over states. Same units as the square root of the
+        monitor's error score, so the two can be compared."""
+        preds = self.member_predictions(states, thrusts, context)
+        spread = preds.std(0) / self.out_norm.std
+        return preds.mean(0), spread.pow(2).mean(-1).sqrt()
+
+
 @torch.no_grad()
-def predict_flight(model, S, A):
+def predict_flight(model, S, A, with_uncertainty=False):
     """One-step predictions along one observed flight, as a live service would make them.
 
     S (T+1, 6), A (T, 2) -> (T, 6), where row t predicts S[t+1] from S[t] and A[t]. A history
     model uses the K steps observed before t (S[t-K..t], A[t-K..t-1]) and its default context
     while fewer than K steps exist. The API, the drift monitor and the retrainer all score
-    models with this rule, so their numbers agree.
+    models with this rule, so their numbers agree. with_uncertainty (ensembles only) also
+    returns the per-step uncertainty (T,).
     """
     S, A = torch.as_tensor(S, dtype=torch.float32), torch.as_tensor(A, dtype=torch.float32)
     K, T = model.history_len, A.shape[0]
+    ctx = None
     if not K:
         if model.context_dim:
             raise ValueError("wind-input models need the true wind, which a live flight does not give")
-        return model(S[:-1], A)
-    ctx = model.default_context.expand(T, -1).clone()
-    if T > K:
-        hs = S.unfold(0, K + 1, 1)[: T - K].permute(0, 2, 1)  # windows S[t-K..t], t = K..T-1
-        ha = A.unfold(0, K, 1)[: T - K].permute(0, 2, 1)
-        ctx[K:] = model.make_context(hs, ha)
+    else:
+        ctx = model.default_context.expand(T, -1).clone()
+        if T > K:
+            hs = S.unfold(0, K + 1, 1)[: T - K].permute(0, 2, 1)  # windows S[t-K..t], t = K..T-1
+            ha = A.unfold(0, K, 1)[: T - K].permute(0, 2, 1)
+            ctx[K:] = model.make_context(hs, ha)
+    if with_uncertainty:
+        return model.predict_with_uncertainty(S[:-1], A, ctx)
     return model(S[:-1], A, ctx)
 
 
@@ -275,6 +331,8 @@ def build_model(cfg):
         return LinearDynamics()
     if cfg.get("model_type") == "physics":
         return PhysicsDynamics()
+    if cfg.get("model_type") == "ensemble":
+        return EnsembleDynamics([build_model(c) for c in cfg["members"]])
     prior = cfg.get("physics_prior", False)
     if cfg.get("history_len", 0) > 0:
         return HistoryDynamics(history_len=cfg["history_len"], latent_dim=cfg["latent_dim"],

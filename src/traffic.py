@@ -51,9 +51,10 @@ def fly_through_api(client, flight_id, S, A):
                                          "flight_id": flight_id})
 
 
-def plot_monitor(blocks, threshold, schedule, out):
+def plot_monitor(blocks, threshold, schedule, out, unc=None):
+    """Block scores (and, for an ensemble, its uncertainty blocks on a second axis)."""
     n = np.array([b["n"] for b in blocks]) / 100  # one block = one flight here
-    fig, ax = plt.subplots(figsize=(10, 4))
+    fig, ax = plt.subplots(figsize=(10, 4.5 if unc else 4))
     ax.semilogy(n, [b["score"] for b in blocks], ".-", lw=1, label="block score (live traffic)")
     if threshold:
         ax.axhline(threshold, color="C3", ls="--", label="threshold")
@@ -66,6 +67,17 @@ def plot_monitor(blocks, threshold, schedule, out):
     if schedule.revert is not None:
         ax.axvline(schedule.revert, color="0.5", ls="--", label="back to nominal")
     ax.plot([], [], color="C2", alpha=0.6, label="served model changed")
+    if unc and unc["recent_blocks"]:
+        ax2 = ax.twinx()
+        ub = unc["recent_blocks"]
+        nu = np.array([b["n"] for b in ub]) / 101  # 101 requests per flight
+        ax2.semilogy(nu, [b["uncertainty"] for b in ub], ".-", color="C1", lw=1, ms=3)
+        thr = [b.get("threshold", unc["threshold"]) for b in ub]  # per block: it changes with the model
+        if any(t is not None for t in thr):
+            ax2.step(nu, [np.nan if t is None else t for t in thr], ":", color="C1", where="post")
+        ax2.set_ylabel("ensemble uncertainty", color="C1")
+        ax.plot([], [], ".-", color="C1", label="ensemble uncertainty (no outcome needed)")
+        ax.plot([], [], ":", color="C1", label="uncertainty threshold")
     ax.set(xlabel="flight (100 observed steps)", ylabel="prediction error score",
            title="Live monitor (from the API's /monitor)")
     ax.legend(loc="upper left", fontsize=8)
@@ -82,10 +94,15 @@ def main():
                    help="seconds between flights (gives the retrainer time to keep up)")
     p.add_argument("--no-revert", action="store_true")
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--drift-mass", type=float, default=DriftSchedule.mass,
+                   help="mass (kg) the drone drifts to")
+    p.add_argument("--drift-wind", type=float, default=DriftSchedule.wind_x,
+                   help="sideways wind (N) it drifts to")
     p.add_argument("--plot", default="data/live_monitor.png")
     args = p.parse_args()
 
-    schedule = DriftSchedule(revert=None) if args.no_revert else DriftSchedule()
+    schedule = DriftSchedule(mass=args.drift_mass, wind_x=args.drift_wind,
+                             **({"revert": None} if args.no_revert else {}))
     rng = np.random.default_rng(args.seed)
     client = Client(args.url)
     t_start, last_status = time.time(), None
@@ -97,17 +114,25 @@ def main():
         score = f"{m['last_score']:.3e}" if m["last_score"] is not None else "-"
         line = (f"flight {f:3d}  mass {mass:.3f} kg  wind {wind_x:.3f} N  score {score}  "
                 f"status {m['status']:11s} model {m['model']}")
-        if m["status"] != last_status or f % 10 == 0:
+        if m.get("uncertainty"):
+            u = m["uncertainty"]
+            line += f"  uncertainty {u['last'] or 0:.4f} ({u['status']})"
+            status = (m["status"], u["status"])
+        else:
+            status = m["status"]
+        if status != last_status or f % 10 == 0:
             print(line, flush=True)
-        last_status = m["status"]
+        last_status = status
         time.sleep(args.pause)
 
     m = client.call("GET", "/monitor?last=0")
     dt = time.time() - t_start
     print(f"\n{args.flights} flights ({m['n_predictions']} predictions) in {dt:.0f} s; "
           f"{m['alarms']} alarms, {m['reloads']} model reloads, final model {m['model']}, "
-          f"status {m['status']}")
-    plot_monitor(m["recent_blocks"], m["threshold"], schedule, args.plot)
+          f"status {m['status']}"
+          + (f"; {m['uncertainty']['alarms']} uncertainty alarms (first at prediction "
+             f"{m['uncertainty']['alarm_at_prediction']})" if m.get("uncertainty") else ""))
+    plot_monitor(m["recent_blocks"], m["threshold"], schedule, args.plot, m.get("uncertainty"))
     print(f"plot saved to {args.plot}")
 
 

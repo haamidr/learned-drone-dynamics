@@ -32,8 +32,10 @@ import argparse
 import copy
 import json
 import os
+import time
 import urllib.request
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,6 +45,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import mlflow
+from mlflow.entities import Metric
 import numpy as np
 import torch
 
@@ -97,15 +100,57 @@ def as_training_data(flights):
     return one_step, (S, A, W)
 
 
-def finetune(model, train_flights, val_flights, cfg):
-    """Fine-tune `model` in place on lists of (S, A) flights (history models on windows)."""
+def finetune(model, train_flights, val_flights, cfg, log=None):
+    """Fine-tune `model` in place on lists of (S, A) flights (history models on windows).
+
+    Ensemble members are fine-tuned separately, each on its own loss: trained jointly on the
+    mean they would stop disagreeing, and the ensemble's uncertainty would be lost. They run
+    in parallel threads (PyTorch releases the GIL in its kernels): 2.5x faster than one after
+    another for 5 members on a laptop CPU. Each member's metrics go to the caller's MLflow run
+    as member<i>_<metric> (MLflow's active run is per thread, so a thread logging on its own
+    would open a run of its own)."""
+    if hasattr(model, "members"):
+        overrides = {k: v for k, v in cfg.items() if k not in ("model_type", "members")}
+        run = mlflow.active_run()
+        client = mlflow.MlflowClient() if run else None
+
+        def member_log(i):
+            def log_metrics(metrics, step):
+                if run:
+                    t = int(time.time() * 1000)
+                    client.log_batch(run.info.run_id, metrics=[
+                        Metric(f"member{i}_{k}", float(v), t, step) for k, v in metrics.items()])
+            return log_metrics
+
+        def one(i):
+            finetune(model.members[i], train_flights, val_flights,
+                     {**cfg["members"][i], **overrides}, log=member_log(i))
+
+        with ThreadPoolExecutor(len(model.members)) as ex:
+            list(ex.map(one, range(len(model.members))))  # list(): re-raise a member's error
+        return model.eval()
     train, traj = as_training_data(train_flights)
     val, traj_val = as_training_data(val_flights)
     if model.history_len:
-        fit_history(model, traj, traj_val, cfg)
+        fit_history(model, traj, traj_val, cfg, log=log)
     else:
-        fit(model, train, val, traj, cfg)
+        fit(model, train, val, traj, cfg, log=log)
     return model.eval()
+
+
+def uncertainty_meta(model, old_meta, flights):
+    """meta.json entry for the uncertainty alarm of a fine-tuned ensemble ({} for other models).
+
+    The threshold of the model it was fine-tuned from, or the highest uncertainty on the
+    flights it was just fine-tuned on if that is higher: the new conditions are now familiar
+    and must not raise the alarm. Without this the monitor would fall back to calibrating
+    on its first blocks of live traffic, a different and much tighter method."""
+    if not hasattr(model, "predict_with_uncertainty"):
+        return {}
+    from src.uncertainty import threshold_on_flights  # src.uncertainty imports this module
+    new = threshold_on_flights(model, flights)
+    old = old_meta.get("uncertainty_threshold")
+    return {"uncertainty_threshold": new if old is None else max(new, float(old))}
 
 
 def load_dir(model_dir):
@@ -262,11 +307,12 @@ def main():
                 print(f"flight {f:3d}: retrained on {len(train_fl)} flights; val score "
                       f"{curr:.3e} -> {cand:.3e} ({'promoted' if accepted else 'rejected'})")
                 if accepted:
+                    unc = uncertainty_meta(candidate, pool[version]["meta"], flights)
                     model, version = candidate.eval(), len(pool)
                     promotions.append(f)
                     new_meta = {"run_id": run_id, "run_name": f"retrain-flight{f}",
                                 "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                                "version": version}
+                                "version": version, **unc}
                     pool.append({"version": version, "model": model, "cfg": ft_cfg, "meta": new_meta})
                     promote(model, ft_cfg, out_dir, new_meta)
                     if args.api_url and notify_api(args.api_url):

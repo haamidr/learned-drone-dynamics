@@ -9,7 +9,15 @@ this process polls GET /monitor and follows the log incrementally (LogTail). On 
 
   1. checks its pool of every model served so far against the latest block of traffic, and
      switches to a stored one if it fits (score under the threshold): no retraining;
-  2. otherwise waits for `collect` blocks of fresh traffic, fine-tunes a copy of the served
+  2. optionally (`settle` > 0) waits for the drift to settle: until the mean score of the
+     last `settle` blocks is within `settle_tol` of the `settle` blocks before (at most
+     `settle_max` blocks). An alarm usually fires partway through a change, and a model
+     fine-tuned on the ramp is out of date when it is done. If the score settled back under
+     the threshold, the drift went away and nothing is retrained. Then the pool is checked
+     again. The cost: the stale model serves while it waits, so this pays off only when a
+     change ends in long stable conditions (off by default; in the default live demo, a
+     50-flight ramp followed by 35 drifted flights, it made things worse);
+  3. otherwise collects `collect` blocks of fresh traffic, fine-tunes a copy of the served
      model on them, and promotes it only if it is clearly better on held-out flights
      (src.drift.should_promote: under the threshold, or `min_gain` lower error).
 
@@ -31,7 +39,8 @@ import mlflow
 import numpy as np
 import torch
 
-from src.drift import finetune, flight_score, load_dir, notify_api, promote, should_promote
+from src.drift import (finetune, flight_score, load_dir, notify_api, promote, should_promote,
+                       uncertainty_meta)
 from src.model import predict_flight
 from src.train import EXPERIMENT, save_model, set_seed
 
@@ -39,7 +48,7 @@ CHUNK = 50  # trajectory length (transitions) cut from logged flights for traini
 
 
 def get_monitor(url):
-    with urllib.request.urlopen(url.rstrip("/") + "/monitor?last=1", timeout=10) as r:
+    with urllib.request.urlopen(url.rstrip("/") + "/monitor?last=50", timeout=10) as r:
         return json.loads(r.read())
 
 
@@ -163,12 +172,14 @@ class Retrainer:
     """The decision logic, separate from HTTP: feed it /monitor snapshots with step()."""
 
     def __init__(self, model_dir, tail, notify=lambda: False, collect=10, val_flights=2,
-                 ft_epochs=150, ft_lr=1e-4, min_gain=0.2, log=print):
+                 ft_epochs=150, ft_lr=1e-4, min_gain=0.2, settle=0, settle_tol=0.1,
+                 settle_max=45, log=print):
         self.model_dir = Path(model_dir)
         self.pool_dir = self.model_dir.with_name(self.model_dir.name + "-pool")
         self.tail, self.notify, self.log = tail, notify, log
         self.collect, self.val_flights, self.min_gain = collect, val_flights, min_gain
         self.ft_epochs, self.ft_lr = ft_epochs, ft_lr
+        self.settle, self.settle_tol, self.settle_max = settle, settle_tol, settle_max
 
         model, cfg, meta = load_dir(self.model_dir)
         self.pool = []
@@ -184,11 +195,13 @@ class Retrainer:
             self.pool.append(self.current)
         self.handled_alarms = None   # alarms from before this process started are not ours
         self.pending_alarm = None    # observation number of an alarm not yet handled
+        self.settling_from = None    # observation number of the alarm being waited out
         self.collecting_from = None  # observation number where data collection started
 
     def step(self, m):
         """Act on one /monitor snapshot. Returns what was done (for logs and tests):
-        None, 'waiting-for-log', 'switched', 'collecting', 'promoted', 'rejected', 'too-little-data'."""
+        None, 'waiting-for-log', 'switched', 'settling', 'recovered', 'collecting', 'promoted',
+        'rejected', 'too-little-data'."""
         self.tail.poll()
         if self.handled_alarms is None:
             self.handled_alarms = m["alarms"]
@@ -204,28 +217,69 @@ class Retrainer:
                 return "waiting-for-log"  # the API's log writer is a moment behind
             alarm_n, self.pending_alarm = self.pending_alarm, None
             return self._on_alarm(alarm_n, block, threshold)
+        if self.settling_from is not None:
+            return self._settle(m, block, threshold)
         if self.collecting_from is not None:
             upto = self.collecting_from + self.collect * block
             if self.tail.last_n >= upto:
                 return self._retrain(upto, threshold)
         return None
 
-    def _on_alarm(self, alarm_n, block, threshold):
-        # the latest block only: older blocks behind the alarm can straddle the change (blocks
-        # need not line up with flights), and the threshold is per block anyway. The block
-        # before it is read too, as history for history models.
-        latest = self.tail.between(alarm_n - 2 * block, alarm_n)
-        fits = [(score_records(e["model"], latest, after=alarm_n - block), e) for e in self.pool
+    def _try_pool(self, upto, block, threshold, why):
+        # the latest block only: older blocks behind it can straddle the change (blocks need
+        # not line up with flights), and the threshold is per block anyway. The block before
+        # it is read too, as history for history models.
+        latest = self.tail.between(upto - 2 * block, upto)
+        fits = [(score_records(e["model"], latest, after=upto - block), e) for e in self.pool
                 if e["version"] != self.current["version"]] if latest else []
         best = min(fits, key=lambda t: t[0]) if fits else None
         if best and best[0] <= threshold:
             self.log(f"  stored model v{best[1]['version']} fits the recent traffic "
                      f"(score {best[0]:.3e}); switching, no retrain")
-            self._serve(best[1], threshold, f"switched back after alarm at observation {alarm_n}")
+            self._serve(best[1], threshold, why)
+            return True
+        return False
+
+    def _on_alarm(self, alarm_n, block, threshold):
+        if self._try_pool(alarm_n, block, threshold,
+                          f"switched back after alarm at observation {alarm_n}"):
             return "switched"
-        self.collecting_from = alarm_n
-        self.log(f"  no stored model fits; collecting {self.collect} blocks of traffic")
+        if self.settle:
+            self.settling_from = alarm_n
+            self.log("  no stored model fits; waiting for the drift to settle")
+            return "settling"
+        self.log("  no stored model fits")
+        return self._collect(alarm_n)
+
+    def _collect(self, start):
+        self.collecting_from = start
+        self.log(f"  collecting {self.collect} blocks of traffic")
         return "collecting"
+
+    def _settle(self, m, block, threshold):
+        blocks = [b for b in m.get("recent_blocks", []) if b["n"] > self.settling_from]
+        k = self.settle
+        if len(blocks) < 2 * k:
+            return None
+        before = np.mean([b["score"] for b in blocks[-2 * k:-k]])
+        last = np.mean([b["score"] for b in blocks[-k:]])
+        if abs(last / before - 1) <= self.settle_tol:
+            how = f"settled after {len(blocks)} blocks (score {before:.3e} -> {last:.3e})"
+        elif len(blocks) >= self.settle_max:
+            how = f"still changing after {len(blocks)} blocks; going ahead"
+        else:
+            return None
+        upto = blocks[-1]["n"]
+        if self.tail.last_n < upto:
+            return "waiting-for-log"
+        self.settling_from = None
+        self.log(f"  drift {how}")
+        if last <= threshold:
+            self.log("  the score is back under the threshold; no retrain")
+            return "recovered"
+        if self._try_pool(upto, block, threshold, "switched after the drift settled"):
+            return "switched"
+        return self._collect(upto)
 
     def _retrain(self, upto, threshold):
         flights = to_flights(self.tail.between(self.collecting_from, upto))
@@ -262,9 +316,13 @@ class Retrainer:
         if not accepted:
             return "rejected"
         v = max(e["version"] for e in self.pool) + 1
+        unc = uncertainty_meta(candidate, cur["meta"], train_chunks + val_chunks)
+        if unc:
+            self.log(f"  uncertainty threshold {cur['meta'].get('uncertainty_threshold', float('nan')):.4f}"
+                     f" -> {unc['uncertainty_threshold']:.4f}")
         entry = {"version": v, "model": candidate, "cfg": ft_cfg, "dir": self.pool_dir / f"v{v}",
                  "meta": {"run_id": run.info.run_id, "run_name": name, "version": v,
-                          "exported_at": now()}}
+                          "exported_at": now(), **unc}}
         promote(candidate, ft_cfg, entry["dir"], entry["meta"])
         self.pool.append(entry)
         self._serve(entry, threshold, "retrained after alarm")
@@ -288,6 +346,12 @@ def main():
     p.add_argument("--val-flights", type=int, default=2)
     p.add_argument("--ft-epochs", type=int, default=150)
     p.add_argument("--ft-lr", type=float, default=1e-4)
+    p.add_argument("--settle", type=int, default=0,
+                   help="after an alarm, wait until the mean score of the last SETTLE blocks is "
+                        "within --settle-tol of the SETTLE before (0, the default: collect at once)")
+    p.add_argument("--settle-tol", type=float, default=0.1)
+    p.add_argument("--settle-max", type=int, default=45,
+                   help="collect anyway after this many blocks (at most the 50 /monitor returns)")
     p.add_argument("--min-gain", type=float, default=0.2,
                    help="a retrained model above the threshold must cut the error by this fraction")
     p.add_argument("--poll", type=float, default=1.0, help="seconds between /monitor polls")
@@ -299,7 +363,8 @@ def main():
     log = lambda msg: print(msg, flush=True)
     r = Retrainer(args.model_dir, LogTail(args.log), lambda: notify_api(args.url),
                   collect=args.collect, val_flights=args.val_flights, ft_epochs=args.ft_epochs,
-                  ft_lr=args.ft_lr, min_gain=args.min_gain, log=log)
+                  ft_lr=args.ft_lr, min_gain=args.min_gain, settle=args.settle,
+                  settle_tol=args.settle_tol, settle_max=args.settle_max, log=log)
     log(f"watching {args.url}; serving v{r.current['version']} "
         f"({r.current['meta'].get('run_name')}), pool of {len(r.pool)}")
     t_end = time.time() + args.max_minutes * 60 if args.max_minutes else None

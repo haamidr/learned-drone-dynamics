@@ -66,7 +66,10 @@ EXPERIMENTS = {
                       "physics + learned residual, mass and wind inferred from last 10 steps"),
     "hybrid-residual": ("train", "mass_wind_noisy", "configs/experiments/hybrid_residual.json",
                         "as hybrid, but the history encoder sees what the physics got wrong"),
+    "ensemble":      ("ensemble", None, "hybrid-residual",
+                      "mean of the hybrid-residual runs with seeds 0-4"),
 }
+ENSEMBLE_SEEDS = (0, 1, 2, 3, 4)  # members of an ensemble experiment (fixed, not --seeds)
 
 TEST_SEED = 2027  # never used for any design choice
 # test conditions: column label -> rollout settings
@@ -105,6 +108,10 @@ def ensure_data(key):
 def run_one(exp, seed):
     if EXPERIMENTS[exp][0] == "physics":
         return  # nothing to train
+    if EXPERIMENTS[exp][0] == "ensemble":
+        for s in ENSEMBLE_SEEDS:  # an ensemble is only its members
+            run_one(EXPERIMENTS[exp][2], s)
+        return
     name = run_name(exp, seed)
     if find_run(name):
         print(f"skip {name} (already finished)")
@@ -168,8 +175,16 @@ def summary(exps, seeds, out_path):
     per_seed = {}
     for exp in exps:
         results = []
-        if EXPERIMENTS[exp][0] == "physics":  # deterministic and untrained: one evaluation
+        kind = EXPERIMENTS[exp][0]
+        if kind == "physics":  # deterministic and untrained: one evaluation
             results.append(evaluate_model(build_model({"model_type": "physics"})))
+        elif kind == "ensemble":  # one model built from fixed member seeds
+            from src.ensemble import from_experiment
+            try:
+                results.append(evaluate_model(from_experiment(EXPERIMENTS[exp][2], ENSEMBLE_SEEDS)[0]))
+            except SystemExit as e:
+                print(f"skip {exp}: {e}")
+                continue
         for s in seeds if not results else []:
             rid = find_run(run_name(exp, s))
             if rid:
