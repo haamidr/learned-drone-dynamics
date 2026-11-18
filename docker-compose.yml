@@ -1,0 +1,58 @@
+# API + Prometheus + Grafana: the live monitor's metrics on a dashboard, with alert rules.
+#
+#   docker compose up -d --build
+#   python -m src.traffic --url http://127.0.0.1:8000 --pause 0.2     # drifting drones
+#
+#   API         http://127.0.0.1:8000/docs
+#   Prometheus  http://127.0.0.1:9090        (alerts: /alerts)
+#   Grafana     http://127.0.0.1:3000        dashboard "Drone dynamics: live model"
+#
+# The API serves models/${SERVE_MODEL:-current} from the host (mounted, so src.autoretrain on
+# the host can promote into it and POST /reload), and writes its traffic log to data/.
+# Every port is bound to 127.0.0.1: this is a local demo (Grafana's viewer is anonymous).
+
+services:
+  api:
+    build: .
+    image: drone-dynamics-api
+    ports: ["127.0.0.1:8000:8000"]
+    environment:
+      MODEL_DIR: /app/models/${SERVE_MODEL:-current}
+      TRAFFIC_LOG: /app/data/traffic_compose.jsonl
+      RELOAD_TOKEN: ${RELOAD_TOKEN:-}
+    volumes:
+      - ./models:/app/models
+      - ./data:/app/data
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    ports: ["127.0.0.1:9090:9090"]
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    depends_on: [api]
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/drone.json
+    ports: ["127.0.0.1:3000:3000"]
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on: [prometheus]
+    restart: unless-stopped
+
+volumes:
+  prometheus-data:
+  grafana-data:

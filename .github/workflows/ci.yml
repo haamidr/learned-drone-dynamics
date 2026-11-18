@@ -48,14 +48,24 @@ jobs:
           pip install torch==2.14.1+cpu --extra-index-url "$TORCH_INDEX"
           pip install -r requirements.txt --extra-index-url "$TORCH_INDEX"
 
-      - name: Train a small model (~1 min) and export it for the image
+      - name: Train a small model (~1 min), register it, export the champion for the image
         run: |
           python -m src.generate_data --n 20000 --n-traj 200 --out data/ci.npz
           python -m src.train --config configs/ci.json --data data/ci.npz --run-name ci-model
-          python -m src.export_model ci-model --out models/current
+          python -m src.registry register ci-model --alias champion
+          python -m src.export_model @champion --out models/current
+          ls -l models/current
+
+      - name: Monitoring stack config is valid (compose file, Prometheus config and alert rules)
+        run: |
+          docker compose config -q
+          docker run --rm --entrypoint promtool -v "$PWD/monitoring:/etc/prometheus:ro" \
+            prom/prometheus:v3.5.0 check config /etc/prometheus/prometheus.yml
 
       - name: Build the image
-        run: docker build -t drone-dynamics-api .
+        run: |
+          docker build -t drone-dynamics-api .
+          docker image ls drone-dynamics-api --format 'image size: {{.Size}}'
 
       - name: Start the container
         run: |
@@ -65,6 +75,13 @@ jobs:
             sleep 1
           done
           echo "API did not become healthy"; exit 1
+
+      - name: The image serves with onnxruntime, without torch
+        run: |
+          curl -s http://127.0.0.1:8000/health | python -c "import json, sys; h = json.load(sys.stdin); print(h); assert h['backend'] == 'onnx'"
+          if docker exec drone-api python -c "import torch" 2>/dev/null; then
+            echo "torch is installed in the image"; exit 1
+          fi
 
       - name: Predictions match the simulator
         run: python -m src.check_api --url http://127.0.0.1:8000

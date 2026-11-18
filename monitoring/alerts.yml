@@ -1,0 +1,39 @@
+# Alert rules on the API's /metrics (src.monitor). Shown in Prometheus at /alerts; route
+# them with an Alertmanager to get notified. The API already applies patience (several
+# blocks in a row) before raising its alarms, so these fire as soon as the gauge does.
+groups:
+  - name: drone-dynamics
+    rules:
+      - alert: DroneApiDown
+        expr: up{job="drone-api"} == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "The /predict API is not answering scrapes"
+
+      - alert: DroneModelDrift
+        expr: drone_drift_alarm == 1
+        labels: {severity: warning}
+        annotations:
+          summary: "Prediction error above the calibrated threshold"
+          description: "The served model no longer fits the observed flights. src.autoretrain retrains on this alarm."
+
+      - alert: DroneUnfamiliarConditions
+        expr: drone_unfamiliar_alarm == 1
+        labels: {severity: warning}
+        annotations:
+          summary: "Ensemble members disagree: conditions unlike the training data"
+          description: "Needs no observed outcome. Known blind spot: updrafts look familiar."
+
+      - alert: DroneTrafficLogDropping
+        expr: increase(drone_traffic_log_dropped_total[5m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "The traffic log writer is falling behind; retraining data is being lost"
+
+      - alert: DronePredictSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(drone_predict_latency_seconds_bucket[5m]))) > 0.025
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "95th percentile time inside /predict above 25 ms"

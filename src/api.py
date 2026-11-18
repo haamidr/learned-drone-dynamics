@@ -3,8 +3,10 @@
     uvicorn src.api:app --port 8000          # then open http://127.0.0.1:8000/docs
 
 The model is loaded from MODEL_DIR (default models/current), a folder written by
-src.export_model. This module needs only torch, fastapi and pydantic (no MLflow), so the
-Docker image stays small.
+src.export_model. It runs on onnxruntime when the folder has an ONNX export (every folder
+written by src.export_model or src.drift.promote has one), else on torch; MODEL_BACKEND=onnx
+or torch forces one (src.serving). The Docker image has onnxruntime, numpy, fastapi and
+pydantic only: no torch, no MLflow.
 
 Live monitoring (src.monitor): if a client sends a `flight_id`, each prediction is scored
 against the state that flight reports next. GET /monitor shows the drift status, GET /metrics
@@ -16,6 +18,7 @@ exposes it to Prometheus. Settings come from environment variables:
     MONITOR_K_STD=4                  threshold = calibration mean + k std
     MONITOR_PATIENCE=3               blocks in a row above the threshold that raise an alarm
     TRAFFIC_LOG_MAX_MB=100           rotate the traffic log to <log>.1 at this size
+    MODEL_BACKEND=auto               onnx, torch, or auto (onnx if exported, see src.serving)
     RELOAD_TOKEN=<secret>            if set, POST /reload needs "Authorization: Bearer <secret>"
 
 Run a single worker (uvicorn's default): the monitor and the flight histories live in this
@@ -42,14 +45,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Optional
 
-import torch
+import numpy as np
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
-from src.model import build_model, load_weights
 from src.model_store import open_model_dir
 from src.monitor import LiveMonitor
+from src.serving import load_backend
 from src.simulator import DT, STATE_NAMES
 
 Finite = Annotated[float, Field(allow_inf_nan=False)]
@@ -84,25 +87,19 @@ class PredictResponse(BaseModel):
 class LoadedModel:
     def __init__(self, model_dir):
         model_dir = Path(model_dir)
-        cfg = json.loads((model_dir / "config.json").read_text())
         meta_path = model_dir / "meta.json"
         self.meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
-        model = build_model(cfg)
-        load_weights(model, model_dir / "model.pt")
-        self.model = model.eval()
-        self.history_len = model.history_len
-        self.ensemble = hasattr(model, "predict_with_uncertainty")
-        self.needs_wind = model.context_dim > 0 and not model.history_len
-        # wind components that never varied in training (e.g. wz with --wind-max 1.0 0.0):
-        # their normalizer std is clamped to ~0, so any other value is amplified ~1e6 times
-        self.fixed_wind = {}
-        if self.needs_wind:
-            mean, std = model.in_norm.mean[-2:].tolist(), model.in_norm.std[-2:].tolist()
-            self.fixed_wind = {i: mean[i] for i in range(2) if std[i] <= 1e-5}
+        self.dir = model_dir
+        self.backend = load_backend(model_dir)
+        info = self.backend.info
+        self.history_len = info["history_len"]
+        self.ensemble = info["ensemble"]
+        self.needs_wind = info["needs_wind"]
+        # wind components that never varied in training (src.onnx_export.serving_info)
+        self.fixed_wind = {int(i): v for i, v in info["fixed_wind"].items()}
         self.name = self.meta.get("run_name", model_dir.name)
         # scale for monitoring errors: the one-step change the model was trained on
-        norm = getattr(model, "out_norm", None)
-        self.delta_std = norm.std.tolist() if norm is not None else [1.0] * len(STATE_NAMES)
+        self.delta_std = info["delta_std"]
 
 
 class FlightHistories:
@@ -177,7 +174,8 @@ app = FastAPI(title="Learned drone dynamics", lifespan=lifespan)
 def health():
     loaded = app.state.loaded
     return {"status": "ok", "model": loaded.meta, "needs_wind": loaded.needs_wind,
-            "history_len": loaded.history_len, "ensemble": loaded.ensemble}
+            "history_len": loaded.history_len, "ensemble": loaded.ensemble,
+            "backend": loaded.backend.kind}
 
 
 @app.post("/predict", response_model=PredictResponse)
@@ -190,26 +188,19 @@ def predict(req: PredictRequest):
         if req.wind is not None and abs(req.wind[i] - value) > 1e-6:
             raise HTTPException(422, f"this model was trained only with wind[{i}] = {value:g} "
                                      f"({'wx' if i == 0 else 'wz'} never varied in its data)")
-    x = torch.tensor([req.state], dtype=torch.float32)
-    u = torch.tensor([req.thrusts], dtype=torch.float32)
-    w = torch.tensor([req.wind], dtype=torch.float32) if req.wind is not None else None
-    used = 0
-    with torch.no_grad():
-        if loaded.history_len:
-            model, past = loaded.model, app.state.histories.window(req.flight_id, loaded.history_len)
-            if past is None:
-                ctx = model.default_context[None]
-            else:
-                hs = torch.tensor([past[0] + [req.state]], dtype=torch.float32)
-                ha = torch.tensor([past[1]], dtype=torch.float32)
-                ctx, used = model.make_context(hs, ha), loaded.history_len
+    f32 = lambda v: np.asarray(v, dtype=np.float32)
+    backend, used = loaded.backend, 0
+    if loaded.history_len:
+        past = app.state.histories.window(req.flight_id, loaded.history_len)
+        if past is None:
+            ctx = backend.default_context
         else:
-            ctx = w
-        if loaded.ensemble:
-            mean, unc = loaded.model.predict_with_uncertainty(x, u, ctx)
-            nxt, uncertainty = mean[0].tolist(), float(unc[0])
-        else:
-            nxt, uncertainty = loaded.model(x, u, ctx)[0].tolist(), None
+            ctx = backend.context(f32([past[0] + [req.state]]), f32([past[1]]))
+            used = loaded.history_len
+    else:
+        ctx = f32([req.wind]) if req.wind is not None else None
+    nxt, uncertainty = backend.step(f32([req.state]), f32([req.thrusts]), ctx)
+    nxt = nxt.tolist()
     app.state.histories.add(req.flight_id, req.state, req.thrusts)
     app.state.monitor.record(req.flight_id, req.state, req.thrusts, req.wind, nxt,
                              time.perf_counter() - t0, uncertainty)

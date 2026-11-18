@@ -146,5 +146,7 @@ def test_retrainer_score_matches_api_score(client):
         state = (np.array(r.json()["next_state"]) + rng.normal(0, 0.01, 6)).tolist()  # noisy observation
     client.app.state.monitor.log.flush()
     recs = read_log(client.log)
-    torch.testing.assert_close(score_records(client.app.state.loaded.model, recs),
+    from src.serving import TorchBackend
+    model = TorchBackend(client.app.state.loaded.dir).model  # the API itself runs on onnxruntime
+    torch.testing.assert_close(score_records(model, recs),
                                float(np.mean([r["score"] for r in recs])), rtol=1e-4, atol=0)

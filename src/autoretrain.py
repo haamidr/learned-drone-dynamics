@@ -21,6 +21,9 @@ this process polls GET /monitor and follows the log incrementally (LogTail). On 
      model on them, and promotes it only if it is clearly better on held-out flights
      (src.drift.should_promote: under the threshold, or `min_gain` lower error).
 
+With `register`, every model it serves is in the Model Registry (src.registry) and the
+alias @live follows what is served, so the registry records each promotion and switch.
+
 Promotion swaps the model folder in (src.model_store; with the threshold in meta.json, so a
 restarted API keeps it) and calls POST /reload (with RELOAD_TOKEN from the environment if
 set). Retrains are logged to MLflow like the offline ones. The pool lives in
@@ -173,13 +176,14 @@ class Retrainer:
 
     def __init__(self, model_dir, tail, notify=lambda: False, collect=10, val_flights=2,
                  ft_epochs=150, ft_lr=1e-4, min_gain=0.2, settle=0, settle_tol=0.1,
-                 settle_max=45, log=print):
+                 settle_max=45, register=False, log=print):
         self.model_dir = Path(model_dir)
         self.pool_dir = self.model_dir.with_name(self.model_dir.name + "-pool")
         self.tail, self.notify, self.log = tail, notify, log
         self.collect, self.val_flights, self.min_gain = collect, val_flights, min_gain
         self.ft_epochs, self.ft_lr = ft_epochs, ft_lr
         self.settle, self.settle_tol, self.settle_max = settle, settle_tol, settle_max
+        self.register = register
 
         model, cfg, meta = load_dir(self.model_dir)
         self.pool = []
@@ -193,6 +197,7 @@ class Retrainer:
                             "meta": {**meta, "version": v}, "dir": self.pool_dir / f"v{v}"}
             promote(model, cfg, self.current["dir"], self.current["meta"])
             self.pool.append(self.current)
+        self._mark_live(self.current)
         self.handled_alarms = None   # alarms from before this process started are not ours
         self.pending_alarm = None    # observation number of an alarm not yet handled
         self.settling_from = None    # observation number of the alarm being waited out
@@ -320,6 +325,8 @@ class Retrainer:
         if unc:
             self.log(f"  uncertainty threshold {cur['meta'].get('uncertainty_threshold', float('nan')):.4f}"
                      f" -> {unc['uncertainty_threshold']:.4f}")
+        if unc:  # with the weights, so an export from MLflow or the registry keeps it
+            mlflow.MlflowClient().log_dict(run.info.run_id, unc, "model/meta.json")
         entry = {"version": v, "model": candidate, "cfg": ft_cfg, "dir": self.pool_dir / f"v{v}",
                  "meta": {"run_id": run.info.run_id, "run_name": name, "version": v,
                           "exported_at": now(), **unc}}
@@ -335,6 +342,23 @@ class Retrainer:
         ok = self.notify()
         self.log(f"  now serving v{entry['version']} ({entry['meta'].get('run_name')})"
                  f"{'; API reloaded' if ok else ''}")
+        self._mark_live(entry)
+
+    def _mark_live(self, entry):
+        """Point the registry alias @live at the served model, registering it if needed."""
+        run_id = entry["meta"].get("run_id")
+        if not self.register or not run_id:
+            if self.register:
+                self.log(f"  v{entry['version']} has no MLflow run; not in the registry")
+            return
+        from src import registry
+        try:
+            rv = registry.version_of_run(run_id) or registry.register(
+                run_id, tags={"source": "live retrain" if entry["version"] else "served at start"})
+            registry.set_alias("live", rv)
+            self.log(f"  registry: {registry.NAME}@live -> version {rv}")
+        except Exception as e:  # the registry is bookkeeping; never stop serving over it
+            self.log(f"  registry update failed: {e}")
 
 
 def main():
@@ -352,6 +376,8 @@ def main():
     p.add_argument("--settle-tol", type=float, default=0.1)
     p.add_argument("--settle-max", type=int, default=45,
                    help="collect anyway after this many blocks (at most the 50 /monitor returns)")
+    p.add_argument("--register", action="store_true",
+                   help="keep the Model Registry alias @live on the served model")
     p.add_argument("--min-gain", type=float, default=0.2,
                    help="a retrained model above the threshold must cut the error by this fraction")
     p.add_argument("--poll", type=float, default=1.0, help="seconds between /monitor polls")
@@ -364,7 +390,8 @@ def main():
     r = Retrainer(args.model_dir, LogTail(args.log), lambda: notify_api(args.url),
                   collect=args.collect, val_flights=args.val_flights, ft_epochs=args.ft_epochs,
                   ft_lr=args.ft_lr, min_gain=args.min_gain, settle=args.settle,
-                  settle_tol=args.settle_tol, settle_max=args.settle_max, log=log)
+                  settle_tol=args.settle_tol, settle_max=args.settle_max,
+                  register=args.register, log=log)
     log(f"watching {args.url}; serving v{r.current['version']} "
         f"({r.current['meta'].get('run_name')}), pool of {len(r.pool)}")
     t_end = time.time() + args.max_minutes * 60 if args.max_minutes else None

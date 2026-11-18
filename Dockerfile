@@ -1,6 +1,6 @@
-# Serves the learned dynamics model over HTTP.
+# Serves the learned dynamics model over HTTP, with onnxruntime: no torch in the image.
 #
-#   python -m src.export_model W0-nominal          # writes models/current (needed by the build)
+#   python -m src.export_model @champion           # writes models/current (needed by the build)
 #   docker build -t drone-dynamics-api .
 #   docker run -p 8000:8000 drone-dynamics-api     # http://localhost:8000/docs
 #
@@ -16,20 +16,20 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# CPU-only torch is ~5x smaller than the default CUDA build. PyPI stays the main index and
-# the PyTorch index is only an extra source: with --index-url alone, pip also takes torch's
-# dependencies from the PyTorch mirror, whose typing-extensions wheel has broken metadata.
-RUN pip install torch==2.14.1+cpu --extra-index-url https://download.pytorch.org/whl/cpu
 COPY requirements-api.txt .
 RUN pip install -r requirements-api.txt
 
-COPY src/ src/
+# the API imports only these (src.serving loads torch lazily and never in onnx mode)
+COPY src/__init__.py src/api.py src/serving.py src/monitor.py src/model_store.py src/simulator.py src/
+# model.onnx (+ context.onnx) and onnx.json are what is served; model.pt is kept so the
+# export can be checked against it (and the folder is the same as everywhere else)
 COPY models/current/ models/current/
 
 RUN useradd --create-home appuser
 USER appuser
 
-ENV MODEL_DIR=/app/models/current
+ENV MODEL_DIR=/app/models/current \
+    MODEL_BACKEND=onnx
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"

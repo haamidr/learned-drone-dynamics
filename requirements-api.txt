@@ -1,6 +1,7 @@
-# Runtime dependencies of the /predict API only (no MLflow, no training tools).
-# torch is installed separately in the Dockerfile from the CPU-only index.
+# Runtime dependencies of the /predict API only (no torch, no MLflow, no training tools):
+# the image serves the ONNX export of the model with onnxruntime (src.serving).
 numpy==2.2.6
+onnxruntime==1.23.2
 fastapi==0.162.5
 uvicorn==0.54.0
 pydantic==2.14.3

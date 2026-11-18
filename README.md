@@ -183,13 +183,70 @@ only. Main findings (position error at 1 s, mean ± std):
   whole step (a likely explanation, not tested). Feeding the encoder the physics residuals
   recovered about half of the loss at 1 s.
 
+## Control: model-predictive control with the learned models
+
+Does a better model fly better? `src.mpc` flies the drone from hover at (0, 5) m to
+(1, 5.5) m and holds it there for 5 s, with noisy sensors and the true mass and wind unknown to
+every controller except the oracle. The planner is the same for every model: the
+cross-entropy method over 0.75 s of thrusts (200 samples, 4 iterations), replanned every step,
+thrusts within the hover controller's limits. History models plan with the context of the
+last 10 observed steps.
+
+```bash
+python -m src.mpc                 # ~40 min -> results/mpc.md, results/mpc.png
+```
+
+Hold error, RMS distance to the target over the last 2 s, cm, mean of 5 episodes
+(full table with settle times in [results/mpc.md](results/mpc.md)):
+
+| controller | nominal | 1 N | 0.65 kg | 0.6 kg + 0.8 N | 1.5 N (outside) | 2 N (outside) |
+|---|---|---|---|---|---|---|
+| PD (tuned) | 3.7 | 45.2 | 73.0 | 57.0 | 67.9 | 90.1 |
+| PID (tuned) | 6.1 | 10.2 | 11.9 (2 of 5 crashed) | 7.9 | 16.7 | 36.5 |
+| MPC + physics prior | 0.9 | 38.2 | 24.9 | 32.5 | 56.9 | 75.1 |
+| MPC + plain MLP (same data as the hybrid) | 4.2 | 95.3 | all crashed | all crashed | 104.7 | 117.9 (4 crashed) |
+| **MPC + adaptive hybrid** | 1.3 | **1.4** | **1.9** | **1.8** | **2.6** | **8.9** |
+| MPC + ensemble + uncertainty penalty | 1.0 | 1.3 | 4.8 | 2.9 | 4.7 | 13.4 |
+| MPC + true model (oracle) | 1.4 | 1.3 | 1.5 | 1.2 | 1.4 | 1.4 |
+
+![MPC distance to target](results/mpc.png)
+
+- **The adaptive hybrid is what makes MPC work.** It holds within 2 cm of the target in every
+  condition inside its training range, as close as the oracle, and settles in 1.5-1.9 s
+  where the tuned PID needs 3.5-4 s. Outside the range it degrades gracefully (2.6 cm at
+  1.5 N, 8.9 cm at 2 N) instead of failing.
+- **A model that does not adapt is worse than none.** With the physics prior (nominal mass,
+  no wind) MPC is the best controller in still air (0.9 cm) but holds 25-75 cm off target under
+  any disturbance: unlike the PID it has no integral action. The plain MLP, trained on
+  the same mixed data as the hybrid but without history, averages the conditions it saw. The
+  planner then exploits its errors: it crashed in all 5 episodes at 0.65 kg and drifted away
+  late in the wind runs (the red curves).
+- **The uncertainty penalty hurt.** Penalizing member disagreement (weight 50) keeps the
+  plan in familiar states rather than on the target, so the ensemble held worse than a
+  single hybrid where it was unsure. Without the penalty (same episodes, `--unc-weight 0`)
+  it matches the hybrid: 1.8 cm at 0.65 kg, 2.7 cm at 1.5 N, 9.0 cm at 2 N. The averaging
+  helps no more than in the one-step accuracy tables, at 5x the planning cost.
+- **Classical baselines were tuned, not strawmen.** A grid search over position and tilt gains,
+  integral gain and tilt limit, on other seeds and over every condition, gives the PD and PID.
+  The PID's integral removes steady wind and mass offsets, but needs 3.5-5 s and crashed twice
+  at 0.65 kg.
+- **Two pitfalls in the setup.** First, a cost on tilt or on thrust away from hover makes even
+  the oracle hold off target, because holding against wind or a heavier drone needs both; the
+  cost has neither, only smooth thrusts and a soft tilt limit. Second, a wide sampling spread
+  piles samples onto the thrust limits and biased the oracle 7 cm high at 0.65 kg; the
+  spread is 0.08 x hover thrust. No case heavier than the training range: 0.75 kg already needs
+  98% of the maximum thrust to hover.
+- **Not real time.** Planning takes 0.1-0.4 s per 0.05 s step in PyTorch (the ensemble 5x
+  more). This compares models; a flight controller would need a compiled model (the ONNX
+  export runs the ensemble 6x faster), fewer samples, or a learned policy.
+
 ## Serving: `/predict` API
 
 Export a trained model from MLflow into a plain folder, then serve it (`nominal-s0` is
 the run made by `python -m src.experiments run nominal --seeds 0`; any run name or id works):
 
 ```bash
-python -m src.export_model nominal-s0          # writes models/current/{model.pt, config.json, meta.json}
+python -m src.export_model nominal-s0          # writes models/current/{model.pt, config.json, meta.json, model.onnx, onnx.json}
 uvicorn src.api:app --port 8000                # docs at http://127.0.0.1:8000/docs
 ```
 
@@ -211,6 +268,65 @@ says whether it used them (K) or the default context (0: the first K steps of a 
 no `flight_id`).
 
 Ensembles are served the same way (see below); their responses also carry `uncertainty`.
+
+### Model Registry
+
+Run names are fine for experiments; for deployment, models go into the MLflow Model
+Registry under one name, `drone-dynamics`, with aliases for their roles (`src.registry`):
+
+```bash
+python -m src.registry register hybrid-residual-s0          # new version from a training run
+python -m src.ensemble hybrid-residual --alias champion     # ensembles are logged as runs too
+python -m src.registry alias champion 3                     # promote another version
+python -m src.registry list
+python -m src.export_model @champion                        # what the Docker image is built from
+```
+
+```
+v  1  ensemble-hybrid-residual-s0-1-2-3-4 @champion              model_type=ensemble
+v  2  hybrid-residual-s0
+v  3  W0-nominal
+v  4  live-retrain-163057                                     source=live retrain
+v  5  live-retrain-164414              @live                  source=live retrain
+```
+
+- **@champion** is the model to ship. CI registers the model it trains as champion and
+  builds the image from `@champion`.
+- **@live** is what the live loop serves: `src.autoretrain --register` (or `src.live_demo
+  --register`) registers each model it serves and moves the alias on every promotion and
+  switch, so the registry records what was served and when. Versions 4 and 5 above are
+  the retrains from two runs of the ensemble live loop (`src.live_demo` below, then the
+  Grafana stack); @live moved from version 1 to each as it was promoted.
+- A version points at its run's `model/` artifacts, so registering copies nothing. Extra
+  facts the API needs (an ensemble's uncertainty threshold) are logged with the run in
+  `model/meta.json` and carried into `meta.json` on export, together with the version.
+- The models are not MLflow-format models (no `MLmodel` file), so versions are created with
+  `MlflowClient.create_model_version`; `mlflow.register_model` refuses them.
+
+### ONNX: serving without torch
+
+Every model folder also holds an ONNX export (`src.onnx_export`, written by
+`src.export_model` and on every promotion): `model.onnx` for one step (with the
+ensemble's uncertainty as a second output), `context.onnx` for history models, and
+`onnx.json` with what the API needs besides the graphs and the hash of the `model.pt` it
+came from. The API runs on onnxruntime when the export matches the weights and falls back
+to torch otherwise (`MODEL_BACKEND=auto`; `onnx` or `torch` forces one); `/health` says
+which. A stale export is never served. Folders from before this: `python -m
+src.onnx_export models/<name>`.
+
+Both backends give the same answers (max difference ~1e-7, tested for every model type and
+through the API). What it buys:
+
+| | torch | onnxruntime |
+|---|---|---|
+| Docker image | 1.4 GB | **452 MB** |
+| container memory, serving | 168 MiB | **66 MiB** |
+| time inside `predict()`: plain MLP / hybrid history / 5-member ensemble | 0.33 / 0.72 / 3.2 ms | **0.12 / 0.29 / 0.50 ms** |
+| `/predict` over HTTP to the container (`src.check_api`, plain MLP) | 4.8 ms | 4.3 ms |
+
+Over HTTP the model is no longer what takes the time. The image holds onnxruntime, numpy,
+FastAPI and pydantic, and only the API's own modules; `tests/test_onnx.py` runs the API with
+torch and MLflow blocked from importing, and CI checks that the container has no torch.
 
 ## Ensemble and uncertainty
 
@@ -317,14 +433,15 @@ What it shows:
 ### Docker
 
 ```bash
-python -m src.export_model nominal-s0          # the image bakes in models/current
+python -m src.export_model @champion           # the image bakes in models/current
 docker build -t drone-dynamics-api .
 docker run -p 8000:8000 drone-dynamics-api
 # serve another model without rebuilding:
 docker run -p 8000:8000 -v "$PWD/models/current:/app/models/current:ro" drone-dynamics-api
 ```
 
-The image installs only `requirements-api.txt` plus CPU-only torch (no MLflow).
+The image installs only `requirements-api.txt` (onnxruntime, no torch, no MLflow) and serves
+the folder's ONNX export; a mounted folder needs one too (`python -m src.onnx_export`).
 
 ### Checking a running API
 
@@ -507,13 +624,56 @@ small per-step errors add up; a single noisy step does not show it.
 The API never stopped answering: retraining runs in its own process and `/reload` swaps the
 model between requests.
 
+## Dashboards and alerts: Prometheus and Grafana
+
+`docker-compose.yml` runs the API with Prometheus (scraping `/metrics` every 5 s, with
+alert rules) and Grafana (a provisioned dashboard, anonymous read-only access). All ports
+are bound to 127.0.0.1.
+
+```bash
+docker compose up -d --build                         # serves models/current
+SERVE_MODEL=ensemble docker compose up -d            # or another folder under models/
+python -m src.traffic --url http://127.0.0.1:8000 --drift-wind 2.0 --no-revert --flights 220
+python -m src.autoretrain --url http://127.0.0.1:8000 --log data/traffic_compose.jsonl \
+    --model-dir models/<SERVE_MODEL> --settle 5 --ft-lr 3e-3 --register   # optional, on the host
+```
+
+Grafana at http://127.0.0.1:3000 (dashboard "Drone dynamics: live model"), Prometheus at
+http://127.0.0.1:9090 (alerts at `/alerts`). The model folder and `data/` are mounted from
+the host, so a retrainer on the host can promote into the served folder and `/reload` it.
+
+![Grafana dashboard](results/grafana_dashboard.png)
+
+The run above: a copy of the ensemble served from the stack, the retrainer on the host, wind
+drifting to 2 N. Both alarms fire at 16:44 (red markers: drift alarms). The retrained
+ensemble is loaded at 16:46 (green markers: model reloads). Its error drops below the
+threshold, and the uncertainty threshold jumps to the new model's own. Time inside
+`/predict` rose from 0.5 to 2.5 ms while the retrainer shared the CPU with the API.
+
+Alert rules (`monitoring/alerts.yml`, checked by `promtool` in CI):
+
+| alert | when |
+|---|---|
+| `DroneApiDown` | the API has not answered scrapes for 30 s |
+| `DroneModelDrift` | the drift alarm is on (the API already applies its patience) |
+| `DroneUnfamiliarConditions` | the ensemble's uncertainty alarm is on |
+| `DroneTrafficLogDropping` | traffic log records were lost in the last 5 min (retraining data) |
+| `DronePredictSlow` | 95th percentile time inside `/predict` above 25 ms for 2 min |
+
+In the run, `DroneModelDrift` and `DroneUnfamiliarConditions` fired and resolved; there is no
+Alertmanager, so they are shown, not sent. `tests/test_monitoring_config.py` checks that
+every metric the dashboard and the rules use is one the API exposes.
+
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every push and pull request:
 
 1. **Unit tests**: `pytest` with CPU-only torch.
-2. **Docker**: trains a small model (`configs/ci.json`, ~1 min), builds the image, starts the
-   container and checks the running service: `src.check_api` (predictions match the
+2. **Docker**: validates the monitoring stack (`docker compose config`, `promtool check
+   config` with the alert rules), trains a small model (`configs/ci.json`, ~1 min), registers it as
+   `@champion`, exports `@champion`, builds the image (printing its size), starts the
+   container, checks that it serves with onnxruntime and has no torch, then checks the
+   running service: `src.check_api` (predictions match the
    simulator, bad input is rejected), then 45 flights of `src.traffic` against it, which must
    calibrate the monitor and raise a drift alarm once the physics change. The monitor plot
    is uploaded as a build artifact.
@@ -533,7 +693,10 @@ model between requests.
 | `src/compare.py` | evaluate saved models side by side on identical test flights |
 | `src/experiments.py`, `configs/experiments/` | every experiment, reproducible over seeds |
 | `results/experiments.md` | multi-seed results table |
-| `src/export_model.py` | copy a model from MLflow into a plain folder for serving |
+| `src/export_model.py` | copy a model from MLflow or the registry into a plain folder for serving |
+| `src/registry.py` | MLflow Model Registry: versions, `@champion` and `@live` aliases |
+| `src/onnx_export.py` | ONNX export of a model folder |
+| `src/serving.py` | onnxruntime and torch backends for the API |
 | `src/api.py` | FastAPI `/predict`, `/health`, `/reload`, `/monitor`, `/metrics` |
 | `src/check_api.py` | check a running API against the simulator |
 | `src/drift.py` | drift stream, detection, automatic retraining and promotion |
@@ -546,5 +709,7 @@ model between requests.
 | `src/uncertainty.py`, `results/uncertainty.md` | does the ensemble's uncertainty track its error? |
 | `src/model_store.py` | swap a served model folder so a complete model is always readable |
 | `.github/workflows/ci.yml`, `configs/ci.json` | CI: tests, image build, checks on the running container |
-| `Dockerfile`, `requirements-api.txt` | API container |
+| `Dockerfile`, `requirements-api.txt` | API container (onnxruntime, no torch) |
+| `docker-compose.yml`, `monitoring/` | API + Prometheus (alert rules) + Grafana (dashboard) |
+| `src/mpc.py`, `results/mpc.md` | model-predictive control with the learned models vs. PID |
 | `tests/` | simulator, model, training, API, drift and live-monitor tests |

@@ -169,9 +169,12 @@ def _load_dir(model_dir):
 
 
 def promote(model, cfg, out_dir, meta):
-    """Replace the served model folder; readers always find a complete model (src.model_store)."""
+    """Replace the served model folder; readers always find a complete model (src.model_store).
+    The folder also gets the ONNX export the API serves from (src.onnx_export)."""
+    from src.onnx_export import write_onnx
     tmp = staging_dir(out_dir)
     torch.save(model.state_dict(), tmp / "model.pt")
+    write_onnx(model, tmp)
     (tmp / "config.json").write_text(json.dumps(cfg, indent=2))
     (tmp / "meta.json").write_text(json.dumps(meta, indent=2))
     swap_in(tmp, out_dir)
