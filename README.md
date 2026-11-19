@@ -9,6 +9,9 @@ State `x = [px, pz, vx, vz, phi, omega]`, input `u = [thrust_left, thrust_right]
 The ground-truth simulator integrates the equations of motion with RK4 at `dt = 0.05 s`.
 All physical constants live in `src/simulator.py`.
 
+The served model (the adaptive hybrid) is described in its [model card](docs/model_card.md):
+intended use, training data, results and known limits.
+
 ## Setup
 
 ```bash
@@ -246,21 +249,23 @@ The results above come from this repo's own simulator. To check them on someone 
 [`benchmarks/safe_control_gym/`](benchmarks/safe_control_gym/) runs the adaptive hybrid on the
 2D quadrotor figure-8 tracking task of
 [safe-control-gym](https://github.com/learnsyslab/safe-control-gym) (pinned commit, PyBullet at
-1000 Hz, a 27 g Crazyflie), against the benchmark's own controllers with their own configs,
-scored by its own `BaseExperiment`. The benchmark is Linux-only, so it runs in a container:
+1000 Hz, a 27 g Crazyflie). It competes against the benchmark's own controllers with their own
+configs, and against its PPO and SAC retrained on this task, all scored by its own
+`BaseExperiment`. The benchmark is Linux-only, so it runs in a container:
 
 ```bash
 docker build -t scg-bench benchmarks/safe_control_gym
 docker run --rm -v "$PWD:/work" -w /work scg-bench python -m benchmarks.safe_control_gym.collect  # 600 episodes, ~5 min
 docker run --rm -v "$PWD:/work" -w /work scg-bench python -m benchmarks.safe_control_gym.train    # ~15 min
-docker run --rm -v "$PWD:/work" -w /work scg-bench python -m benchmarks.safe_control_gym.run      # ~30 min
+docker run --rm -v "$PWD:/work" -w /work scg-bench python -m benchmarks.safe_control_gym.rl --algo ppo --variant nominal  # x4: ppo/sac, nominal/randomized; ~40 min (PPO), ~2 h (SAC)
+docker run --rm -v "$PWD:/work" -w /work scg-bench python -m benchmarks.safe_control_gym.run      # ~15 min
 ```
 
 The model is `configs/experiments/hybrid_residual.json` unchanged, with the Crazyflie's nominal
 constants for its physics prior (`"physics"` in the config). It is trained on 600 episodes of
 the benchmark's simulator flown by its PID, with random mass, side force and reference, and
 never told the mass or the force. Our planner is box-constrained iLQR with the benchmark MPC's
-cost and horizon.
+cost and horizon, real time on one CPU thread.
 
 Position RMSE, cm, 10 episodes per cell (same starts for every controller), mean over episodes
 that did not leave the flight area; full table and notes in
@@ -272,12 +277,17 @@ that did not leave the flight area; full table and notes in
 | LQR (benchmark) | 20.5 | 45.9 | 21.3 | 30.1 | 68.6 |
 | Linear MPC (benchmark) | 8.6 (3 failed) | 25.6 (3 failed) | 9.6 (2 failed) | 16.0 (2 failed) | 39.0 (4 failed) |
 | MPC, nonlinear (benchmark) | **12.9** | 22.3 | **13.2** | **16.6** | 29.9 |
+| PPO, nominal | 13.7 | 25.0 | 19.9 | 23.6 | 35.2 |
+| PPO, randomized mass and force | 19.1 | 22.2 | 23.3 | 24.5 | 26.6 |
+| SAC, nominal | 22.4 | 31.6 | 27.1 | 29.9 | 43.9 |
+| SAC, randomized mass and force | 29.3 | 33.3 | 30.9 | 32.3 | 39.3 |
 | ours, physics only | 13.9 | 24.7 | 14.2 | 18.2 | 33.5 |
-| **ours, adaptive hybrid** | 14.4 | **16.5** | 14.9 | 17.0 | **18.2** |
+| **ours, adaptive hybrid** | 14.4 | **16.5** | 15.0 | 17.0 | **18.2** |
 
 - **Under wind the adaptive hybrid is the best controller in the benchmark.** It is 26% better than
-  the benchmark's nonlinear MPC at 0.05 N and 39% better at 0.08 N, a force outside its training
-  range. It never fails, where the PID fails 3 to 10 of the 10 episodes in each windy condition. With the same
+  the benchmark's nonlinear MPC at 0.05 N, and 39% better at 0.08 N, a force outside its training
+  range. It also beats the best RL policy (PPO trained on random mass and force) by 26% and 32%.
+  It never fails, where the PID fails 3 to 10 of the 10 episodes in each windy condition. With the same
   planner on the nominal physics, it tracks no better than the benchmark's MPC; the
   learned model makes the difference.
 - **Without wind it is level with the benchmark's MPC, not better** (1-2 cm behind, well within
@@ -285,15 +295,26 @@ that did not leave the flight area; full table and notes in
   barely matters to it.
 - **Lower averages for Linear MPC and PID come with failed episodes.** They fail the hardest starts,
   which leaves the easier ones in their average.
+- **RL: domain randomization trades still-air accuracy for robustness.** The benchmark's PPO and SAC
+  (its code and hyperparameters) are retrained on this task, once on the nominal drone and
+  once with random mass and force each episode, the same ranges as our model's data. PPO on the
+  nominal drone matches the MPC in still air; randomized, it is 24% better than nominal PPO at
+  0.08 N but worse without wind. SAC with the benchmark's settings (200k steps) is behind PPO
+  everywhere. One change to the benchmark's RL setup: actions scale thrust ±50% around the
+  *nominal* hover. The benchmark scales by the true mass, which would tell the policy the mass.
+  Its ±10% around the nominal hover cannot hold a 15% heavier drone up (a first run scored
+  48-94 cm there).
 - **Planning used the prior's derivatives.** The learned model predicts 0.4 s ahead 6-13x more
   accurately than the prior on held-out episodes. But iLQR planned on its own Jacobians tracked
   worse than physics only: a network's derivatives are noisy even where its values are right.
   So the model predicts the plan and the prior supplies the derivatives. Tuned on nominal
   conditions only (seeds 100-102); the table is seeds 0-9.
-- **RL is not in the table.** The benchmark's PPO/SAC configs for this drone are for a different
-  task setup, and training them is a project of its own. The benchmark's paper has no
-  figure-8 numbers for the 2D quadrotor, so all of these were run here.
-- **Not real time either:** 10-15 s per 6 s episode in PyTorch, against 4 s for their CasADi MPC.
+- **Real time.** Each 20 ms control step is planned in 5.9 ms (median; 99th percentile 8.0 ms,
+  never over 20 ms) on one CPU thread for the hybrid. The iLQR backward pass runs in NumPy with
+  closed-form prior Jacobians and a closed-form 2-thrust box QP. The model's 20-step forward
+  pass for all 5 line-search step sizes is one ONNX graph (onnxruntime), compiled when the
+  controller starts and checked to give the same tracking as PyTorch. It was 30-40 ms per step
+  in plain PyTorch.
 
 ## Serving: `/predict` API
 
@@ -767,5 +788,6 @@ every metric the dashboard and the rules use is one the API exposes.
 | `Dockerfile`, `requirements-api.txt` | API container (onnxruntime, no torch) |
 | `docker-compose.yml`, `monitoring/` | API + Prometheus (alert rules) + Grafana (dashboard) |
 | `src/mpc.py`, `results/mpc.md` | model-predictive control with the learned models vs. PID |
-| `benchmarks/safe_control_gym/`, `results/safe_control_gym.md` | external benchmark: data, training, iLQR planner, evaluation against the benchmark's controllers (container) |
+| `benchmarks/safe_control_gym/`, `results/safe_control_gym.md` | external benchmark: data, training, real-time iLQR planner, RL baselines, evaluation against the benchmark's controllers (container) |
+| `docs/model_card.md` | model card for the adaptive hybrid: intended use, data, results, limits |
 | `tests/` | simulator, model, training, API, drift and live-monitor tests |

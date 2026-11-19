@@ -13,6 +13,8 @@ The benchmark's controllers use their example configs for this task unchanged:
 - Linear MPC: horizon 40, qrqp, from linear_mpc_quadrotor_2D_track.yaml
 - MPC: nonlinear, horizon 20, ipopt, from mpc_quadrotor_2D_track.yaml (nominal model)
 They know the nominal Crazyflie model (27 g, no force) and nothing about the condition.
+- PPO and SAC: the benchmark's RL code and hyperparameters, retrained on this task by .rl,
+  on the nominal drone and with random mass and force (models/scg-rl/).
 
 Ours (.ours.LearnedMPC: box-constrained iLQR, the benchmark MPC's cost and horizon, same planner
 for both): physics only (this repo's prior with the nominal constants: what the benchmark's MPC
@@ -43,6 +45,9 @@ def make_controller(name, f, model_dir):
     if name in ALGO_CONFIGS:
         algo, path = ALGO_CONFIGS[name]
         return make(algo, f, **yaml.safe_load(Path(path).read_text())["algo_config"])
+    if name in RL_POLICIES:
+        from benchmarks.safe_control_gym.rl import RLPolicy
+        return RLPolicy(f, RL_POLICIES[name])
     from benchmarks.safe_control_gym.ours import LearnedMPC
     if name == "Ours: iLQR-MPC, physics only":
         return LearnedMPC(f)
@@ -60,6 +65,7 @@ def evaluate(name, fx, mass, episodes, model_dir):
     data, metrics = exp.run_evaluation(n_episodes=episodes, seeds=list(range(episodes)), verbose=False)
     steps = int(env.CTRL_FREQ * env.EPISODE_LEN_SEC)
     lengths = [len(a) for a in data["action"]]
+    plan_ms = np.array(getattr(ctrl, "plan_times", [])) * 1000
     ctrl.close()
     env.close()
     rmse = np.atleast_1d(metrics["rmse"]).astype(float)
@@ -67,10 +73,14 @@ def evaluate(name, fx, mass, episodes, model_dir):
     ok = [r for r, fl in zip(rmse, failed) if not fl]
     return {"controller": name, "rmse_all": rmse.tolist(), "failures": int(sum(failed)),
             "rmse": float(np.mean(ok)) if ok else None, "rmse_std": float(np.std(ok)) if ok else None,
-            "seconds_per_episode": (time.time() - t0) / episodes}
+            "seconds_per_episode": (time.time() - t0) / episodes,
+            **({"plan_ms_median": float(np.median(plan_ms)), "plan_ms_p99": float(np.percentile(plan_ms, 99)),
+                "plan_within_20ms": float(np.mean(plan_ms < 20))} if len(plan_ms) else {})}
 
 
-CONTROLLERS = ["PID", "LQR", "Linear MPC", "MPC (nonlinear)",
+RL_POLICIES = {"PPO, nominal": "models/scg-rl/ppo-nominal", "PPO, randomized": "models/scg-rl/ppo-randomized",
+               "SAC, nominal": "models/scg-rl/sac-nominal", "SAC, randomized": "models/scg-rl/sac-randomized"}
+CONTROLLERS = ["PID", "LQR", "Linear MPC", "MPC (nonlinear)", *RL_POLICIES,
                "Ours: iLQR-MPC, physics only", "Ours: iLQR-MPC, adaptive hybrid"]
 
 
@@ -81,9 +91,14 @@ NOTES = """How to read it:
 - The RMSE includes the start: initial states are up to 1 m off the path, so even a perfect
   tracker scores several cm. Every controller gets the same 10 starts.
 - Their controllers: the benchmark's example configs for this task, unchanged. The MPCs and LQR
-  use the nominal model (27 g, no force), as does "physics only". RL (PPO, SAC) is not here:
-  the benchmark's trained policies for the 2D quadrotor are for a different task setup
-  (scale 1, 5 s episodes, normalised actions), and retraining them is out of scope.
+  use the nominal model (27 g, no force), as does "physics only".
+- RL: the benchmark's PPO and SAC (its code and hyperparameters for the 2D quadrotor, 500k and
+  200k steps), retrained here on this task (its own trained policies are for another setup),
+  by .rl: "nominal" on the nominal drone, "randomized" with a random mass and force every
+  episode from the same ranges as our training data. Actions scale thrust +-50% around the
+  nominal hover (the benchmark: +-10% around the true hover, which gives the mass away, and
+  +-10% around the nominal one cannot hold a heavier drone up; see .rl). Best of their
+  training-time evaluations, deterministic actions.
 - Ours: box-constrained iLQR with the benchmark MPC's own cost (Q 5 on position, 0.1 on the
   rest, R 0.1) and horizon (20 steps), on two models. "Physics only" is this repo's prior with
   the nominal constants (Euler steps at 50 Hz: it knows what their MPC's model knows, integrated
@@ -94,8 +109,8 @@ NOTES = """How to read it:
   predicted by the model, the backward pass uses the prior's derivatives (the learned model's
   own were too noisy for iLQR).
 - The planner was tuned on nominal conditions only, on seeds 100-102; these are seeds 0-9.
-- Ours runs in Python with PyTorch at 10-15 s per 6 s episode: slower than real time, where
-  their MPC (CasADi + IPOPT) takes 4 s. It is a model comparison, not a deployable controller.
+- Ours plans each 20 ms control step within the step on one CPU thread: NumPy for iLQR, the
+  model's 20-step forward pass compiled to ONNX (onnxruntime). Planning time per step below.
 """
 
 
@@ -124,9 +139,17 @@ def report(results, episodes, out_md):
              "|---|" + "---|" * len(conds)]
     for n in names:
         lines.append(f"| {n} | " + " | ".join(fmt(cell.get((c, n))) for c in conds) + " |")
-    lines += ["", "Seconds per episode (6 s of flight): " + ", ".join(
+    lines += ["", "Seconds per episode (6 s of flight, including the simulation): " + ", ".join(
         f"{n} {np.mean([cell[(c, n)]['seconds_per_episode'] for c in conds if (c, n) in cell]):.1f}"
-        for n in names), "", NOTES]
+        for n in names), ""]
+    timed = [r for r in results if "plan_ms_median" in r]
+    if timed:
+        lines += ["Planning time per control step (budget 20 ms at 50 Hz), one CPU thread:", "",
+                  "| controller | condition | median ms | 99th percentile ms | steps within 20 ms |", "|---|---|---|---|---|"]
+        lines += [f"| {r['controller']} | {r['condition']} | {r['plan_ms_median']:.1f} | {r['plan_ms_p99']:.1f} | "
+                  f"{r['plan_within_20ms'] * 100:.1f}% |" for r in timed]
+        lines.append("")
+    lines.append(NOTES)
     Path(out_md).write_text("\n".join(lines), encoding="utf-8")
     print("\n".join(lines))
 
@@ -140,6 +163,8 @@ def main():
     p.add_argument("--results", default="data/scg/results.json")
     p.add_argument("--out", default="results/safe_control_gym.md")
     args = p.parse_args()
+    import torch
+    torch.set_num_threads(1)  # every controller single-threaded, as on a flight computer core
     path = Path(args.results)
     results = json.loads(path.read_text()) if path.exists() else []
     done = {(r["condition"], r["controller"]) for r in results}
