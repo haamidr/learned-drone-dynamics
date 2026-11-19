@@ -260,7 +260,8 @@ def main():
                                "n_train": traj[1].shape[0] * traj[1].shape[1]})
             fit_history(model, traj, traj_val, cfg)
             model.fit_default_context(*traj[:2])
-            log_evaluation(model)
+            if "physics" not in cfg:  # rollouts on this repo's simulator; not for another drone
+                log_evaluation(model)
             save_model(model, cfg)
         return
 
@@ -271,7 +272,8 @@ def main():
         mlflow.log_params({"data": args.data, "data_sha256": data_fingerprint(args.data),
                            "model": "mlp", "n_train": len(train[0])})
         fit(model, train, val, traj, cfg)
-        log_evaluation(model, val)
+        if "physics" not in cfg:
+            log_evaluation(model, val)
         save_model(model, cfg)
 
 

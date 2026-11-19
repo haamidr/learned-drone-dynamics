@@ -26,36 +26,50 @@ class Normalizer(nn.Module):
 
 N_POS = 2  # px, pz come first in the state vector
 
+# Nominal constants of the physics prior: this repo's simulator. A model config may override
+# them with "physics": {...} (e.g. for another drone, benchmarks/safe_control_gym).
+PHYSICS = {"mass": MASS, "inertia": INERTIA, "arm": ARM, "dt": DT, "g": G}
 
-def physics_step(states, thrusts):
+
+def physics_constants(physics=None):
+    unknown = set(physics or {}) - set(PHYSICS)
+    if unknown:
+        raise ValueError(f"unknown physics constants {sorted(unknown)}; known: {sorted(PHYSICS)}")
+    return {**PHYSICS, **(physics or {})}
+
+
+def physics_step(states, thrusts, physics=None):
     """Simplified physics: one explicit Euler step of the nominal drone (0.5 kg, no wind).
 
     Deliberately not the simulator itself (RK4, true mass and wind): it stands for the
     rough first-principles model an engineer would write down, and the network learns what
-    it gets wrong (integration error, extra payload, wind).
+    it gets wrong (integration error, extra payload, wind). `physics` overrides the nominal
+    constants (mass, inertia, arm, dt, g).
     """
+    p = PHYSICS if physics is None else physics
     vx, vz, phi, omega = states[..., 2], states[..., 3], states[..., 4], states[..., 5]
     total = thrusts[..., 0] + thrusts[..., 1]
-    ax = -total * torch.sin(phi) / MASS
-    az = total * torch.cos(phi) / MASS - G
-    alpha = (thrusts[..., 1] - thrusts[..., 0]) * ARM / INERTIA
-    return states + DT * torch.stack([vx, vz, ax, az, omega, alpha], dim=-1)
+    ax = -total * torch.sin(phi) / p["mass"]
+    az = total * torch.cos(phi) / p["mass"] - p["g"]
+    alpha = (thrusts[..., 1] - thrusts[..., 0]) * p["arm"] / p["inertia"]
+    return states + p["dt"] * torch.stack([vx, vz, ax, az, omega, alpha], dim=-1)
 
 
 class PhysicsDynamics(nn.Module):
     """The physics prior alone, with the model interface; a baseline for the hybrid models."""
 
-    def __init__(self, state_dim=6):
+    def __init__(self, state_dim=6, physics=None):
         super().__init__()
         self.context_dim = 0
         self.history_len = 0
+        self.physics = physics_constants(physics)
         self.out_norm = Normalizer(state_dim)  # delta scale, for scores in delta-std units
 
     def make_context(self, hist_states, hist_thrusts, wind):
         return None
 
     def forward(self, states, thrusts, context=None):
-        return physics_step(states, thrusts)
+        return physics_step(states, thrusts, self.physics)
 
 
 class DynamicsMLP(nn.Module):
@@ -74,11 +88,12 @@ class DynamicsMLP(nn.Module):
     """
 
     def __init__(self, state_dim=6, input_dim=2, hidden_size=128, num_layers=3, context_dim=0,
-                 physics_prior=False):
+                 physics_prior=False, physics=None):
         super().__init__()
         self.context_dim = context_dim
         self.history_len = 0
         self.physics_prior = physics_prior
+        self.physics = physics_constants(physics)
         d_in = state_dim - N_POS + input_dim + context_dim
         layers, d = [], d_in
         for _ in range(num_layers):
@@ -107,21 +122,21 @@ class DynamicsMLP(nn.Module):
         self.in_norm.fit(self._inputs(states, thrusts, context))
         self.out_norm.fit(next_states - states)
         if self.physics_prior:
-            self.res_norm.fit(next_states - physics_step(states, thrusts))
+            self.res_norm.fit(next_states - physics_step(states, thrusts, self.physics))
 
     def forward_normalized(self, states, thrusts, context=None):
         """Normalized delta prediction (out_norm units); used for the training loss."""
         out = self.net(self.in_norm.normalize(self._inputs(states, thrusts, context)))
         if not self.physics_prior:
             return out
-        nxt = physics_step(states, thrusts) + self.res_norm.denormalize(out)
+        nxt = physics_step(states, thrusts, self.physics) + self.res_norm.denormalize(out)
         return self.out_norm.normalize(nxt - states)
 
     def forward(self, states, thrusts, context=None):
         """Predicted next state in physical units."""
         out = self.net(self.in_norm.normalize(self._inputs(states, thrusts, context)))
         if self.physics_prior:
-            return physics_step(states, thrusts) + self.res_norm.denormalize(out)
+            return physics_step(states, thrusts, self.physics) + self.res_norm.denormalize(out)
         return states + self.out_norm.denormalize(out)
 
 
@@ -155,7 +170,7 @@ class LinearDynamics(nn.Module):
         return states + self._features(states, thrusts) @ self.W
 
 
-def history_features(hist_states, hist_thrusts, physics_residual=False):
+def history_features(hist_states, hist_thrusts, physics_residual=False, physics=None):
     """Per-step features of an observed history: [vx, vz, phi, omega, u, change in those 4].
 
     hist_states (B, K+1, 6), hist_thrusts (B, K, 2) -> (B, K, 10). Positions are dropped,
@@ -166,7 +181,7 @@ def history_features(hist_states, hist_thrusts, physics_residual=False):
     """
     s = hist_states[..., N_POS:]
     if physics_residual:
-        change = s[:, 1:] - physics_step(hist_states[:, :-1], hist_thrusts)[..., N_POS:]
+        change = s[:, 1:] - physics_step(hist_states[:, :-1], hist_thrusts, physics)[..., N_POS:]
     else:
         change = s[:, 1:] - s[:, :-1]
     return torch.cat([s[:, :-1], hist_thrusts, change], dim=-1)
@@ -182,7 +197,7 @@ class HistoryDynamics(nn.Module):
     N_FEAT = 10
 
     def __init__(self, history_len=10, latent_dim=4, hidden_size=128, num_layers=3,
-                 encoder_hidden=64, physics_prior=False, residual_history=False):
+                 encoder_hidden=64, physics_prior=False, residual_history=False, physics=None):
         super().__init__()
         self.history_len = history_len
         self.residual_history = residual_history
@@ -194,7 +209,9 @@ class HistoryDynamics(nn.Module):
             nn.Linear(encoder_hidden, latent_dim),
         )
         self.dyn = DynamicsMLP(hidden_size=hidden_size, num_layers=num_layers,
-                               context_dim=latent_dim, physics_prior=physics_prior)
+                               context_dim=latent_dim, physics_prior=physics_prior,
+                               physics=physics)
+        self.physics = self.dyn.physics
         # context used before K steps of a flight have been observed: the average latent
         # over the training windows (set by fit_default_context after training)
         self.register_buffer("default_context", torch.zeros(latent_dim))
@@ -209,7 +226,8 @@ class HistoryDynamics(nn.Module):
         The latent is learned, so its slots in the dynamics input normalizer are left at
         mean 0 / std 1 and the encoder learns whatever scale suits it.
         """
-        self.hist_norm.fit(history_features(S, A, self.residual_history).reshape(-1, self.N_FEAT))
+        self.hist_norm.fit(history_features(S, A, self.residual_history, self.physics)
+                           .reshape(-1, self.N_FEAT))
         flat = lambda z: z.reshape(-1, z.shape[-1])
         X, U, Y = flat(S[:, :-1]), flat(A), flat(S[:, 1:])
         self.dyn.fit_normalizers(X, U, Y, torch.zeros(len(X), self.context_dim))
@@ -218,7 +236,8 @@ class HistoryDynamics(nn.Module):
 
     def make_context(self, hist_states, hist_thrusts, wind=None):
         """Latent context from history (B, K+1, 6) and (B, K, 2). The wind argument is ignored."""
-        feats = self.hist_norm.normalize(history_features(hist_states, hist_thrusts, self.residual_history))
+        feats = self.hist_norm.normalize(history_features(hist_states, hist_thrusts,
+                                                          self.residual_history, self.physics))
         return self.encoder(feats.flatten(1))
 
     @torch.no_grad()
@@ -330,7 +349,7 @@ def build_model(cfg):
     if cfg.get("model_type") == "linear":
         return LinearDynamics()
     if cfg.get("model_type") == "physics":
-        return PhysicsDynamics()
+        return PhysicsDynamics(physics=cfg.get("physics"))
     if cfg.get("model_type") == "ensemble":
         return EnsembleDynamics([build_model(c) for c in cfg["members"]])
     prior = cfg.get("physics_prior", False)
@@ -338,6 +357,8 @@ def build_model(cfg):
         return HistoryDynamics(history_len=cfg["history_len"], latent_dim=cfg["latent_dim"],
                                hidden_size=cfg["hidden_size"], num_layers=cfg["num_layers"],
                                physics_prior=prior,
-                               residual_history=cfg.get("residual_history", False))
+                               residual_history=cfg.get("residual_history", False),
+                               physics=cfg.get("physics"))
     return DynamicsMLP(hidden_size=cfg["hidden_size"], num_layers=cfg["num_layers"],
-                       context_dim=2 if cfg.get("use_wind_input") else 0, physics_prior=prior)
+                       context_dim=2 if cfg.get("use_wind_input") else 0, physics_prior=prior,
+                       physics=cfg.get("physics"))

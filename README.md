@@ -240,6 +240,61 @@ Hold error, RMS distance to the target over the last 2 s, cm, mean of 5 episodes
   more). This compares models; a flight controller would need a compiled model (the ONNX
   export runs the ensemble 6x faster), fewer samples, or a learned policy.
 
+## External benchmark: safe-control-gym
+
+The results above come from this repo's own simulator. To check them on someone else's,
+[`benchmarks/safe_control_gym/`](benchmarks/safe_control_gym/) runs the adaptive hybrid on the
+2D quadrotor figure-8 tracking task of
+[safe-control-gym](https://github.com/learnsyslab/safe-control-gym) (pinned commit, PyBullet at
+1000 Hz, a 27 g Crazyflie), against the benchmark's own controllers with their own configs,
+scored by its own `BaseExperiment`. The benchmark is Linux-only, so it runs in a container:
+
+```bash
+docker build -t scg-bench benchmarks/safe_control_gym
+docker run --rm -v "$PWD:/work" -w /work scg-bench python -m benchmarks.safe_control_gym.collect  # 600 episodes, ~5 min
+docker run --rm -v "$PWD:/work" -w /work scg-bench python -m benchmarks.safe_control_gym.train    # ~15 min
+docker run --rm -v "$PWD:/work" -w /work scg-bench python -m benchmarks.safe_control_gym.run      # ~30 min
+```
+
+The model is `configs/experiments/hybrid_residual.json` unchanged, with the Crazyflie's nominal
+constants for its physics prior (`"physics"` in the config). It is trained on 600 episodes of
+the benchmark's simulator flown by its PID, with random mass, side force and reference, and
+never told the mass or the force. Our planner is box-constrained iLQR with the benchmark MPC's
+cost and horizon.
+
+Position RMSE, cm, 10 episodes per cell (same starts for every controller), mean over episodes
+that did not leave the flight area; full table and notes in
+[results/safe_control_gym.md](results/safe_control_gym.md):
+
+| controller | nominal | wind 0.05 N | mass +15% | mass +15%, wind 0.03 N | wind 0.08 N (outside training) |
+|---|---|---|---|---|---|
+| PID (benchmark) | 13.8 | 13.5 (5 of 10 failed) | 14.5 | 14.5 (3 failed) | all 10 failed |
+| LQR (benchmark) | 20.5 | 45.9 | 21.3 | 30.1 | 68.6 |
+| Linear MPC (benchmark) | 8.6 (3 failed) | 25.6 (3 failed) | 9.6 (2 failed) | 16.0 (2 failed) | 39.0 (4 failed) |
+| MPC, nonlinear (benchmark) | **12.9** | 22.3 | **13.2** | **16.6** | 29.9 |
+| ours, physics only | 13.9 | 24.7 | 14.2 | 18.2 | 33.5 |
+| **ours, adaptive hybrid** | 14.4 | **16.5** | 14.9 | 17.0 | **18.2** |
+
+- **Under wind the adaptive hybrid is the best controller in the benchmark.** It is 26% better than
+  the benchmark's nonlinear MPC at 0.05 N and 39% better at 0.08 N, a force outside its training
+  range. It never fails, where the PID fails 3 to 10 of the 10 episodes in each windy condition. With the same
+  planner on the nominal physics, it tracks no better than the benchmark's MPC; the
+  learned model makes the difference.
+- **Without wind it is level with the benchmark's MPC, not better** (1-2 cm behind, well within
+  the spread of the random starts). The MPC's model is exact there, and a 15% heavier drone
+  barely matters to it.
+- **Lower averages for Linear MPC and PID come with failed episodes.** They fail the hardest starts,
+  which leaves the easier ones in their average.
+- **Planning used the prior's derivatives.** The learned model predicts 0.4 s ahead 6-13x more
+  accurately than the prior on held-out episodes. But iLQR planned on its own Jacobians tracked
+  worse than physics only: a network's derivatives are noisy even where its values are right.
+  So the model predicts the plan and the prior supplies the derivatives. Tuned on nominal
+  conditions only (seeds 100-102); the table is seeds 0-9.
+- **RL is not in the table.** The benchmark's PPO/SAC configs for this drone are for a different
+  task setup, and training them is a project of its own. The benchmark's paper has no
+  figure-8 numbers for the 2D quadrotor, so all of these were run here.
+- **Not real time either:** 10-15 s per 6 s episode in PyTorch, against 4 s for their CasADi MPC.
+
 ## Serving: `/predict` API
 
 Export a trained model from MLflow into a plain folder, then serve it (`nominal-s0` is
@@ -712,4 +767,5 @@ every metric the dashboard and the rules use is one the API exposes.
 | `Dockerfile`, `requirements-api.txt` | API container (onnxruntime, no torch) |
 | `docker-compose.yml`, `monitoring/` | API + Prometheus (alert rules) + Grafana (dashboard) |
 | `src/mpc.py`, `results/mpc.md` | model-predictive control with the learned models vs. PID |
+| `benchmarks/safe_control_gym/`, `results/safe_control_gym.md` | external benchmark: data, training, iLQR planner, evaluation against the benchmark's controllers (container) |
 | `tests/` | simulator, model, training, API, drift and live-monitor tests |
