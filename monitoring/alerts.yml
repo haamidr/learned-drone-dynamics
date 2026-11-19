@@ -1,5 +1,5 @@
-# Alert rules on the API's /metrics (src.monitor). Shown in Prometheus at /alerts; route
-# them with an Alertmanager to get notified. The API already applies patience (several
+# Alert rules on the API's /metrics (src.monitor). Shown in Prometheus at /alerts and sent
+# through Alertmanager (monitoring/alertmanager.yml). The API already applies patience (several
 # blocks in a row) before raising its alarms, so these fire as soon as the gauge does.
 groups:
   - name: drone-dynamics

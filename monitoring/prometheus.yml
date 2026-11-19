@@ -2,6 +2,11 @@ global:
   scrape_interval: 5s       # a 5 s flight is one monitor block; scrape at least that often
   evaluation_interval: 5s
 
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
 rule_files:
   - /etc/prometheus/alerts.yml
 

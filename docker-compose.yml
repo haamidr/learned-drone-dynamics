@@ -1,10 +1,12 @@
-# API + Prometheus + Grafana: the live monitor's metrics on a dashboard, with alert rules.
+# API + Prometheus + Alertmanager + Grafana: the live monitor's metrics on a dashboard, with
+# alerts that are sent (to a local log by default, Slack or email if configured).
 #
 #   docker compose up -d --build
 #   python -m src.traffic --url http://127.0.0.1:8000 --pause 0.2     # drifting drones
 #
 #   API         http://127.0.0.1:8000/docs
 #   Prometheus  http://127.0.0.1:9090        (alerts: /alerts)
+#   Alertmanager http://127.0.0.1:9093       sent alerts: data/alerts.jsonl, docker compose logs alert-sink
 #   Grafana     http://127.0.0.1:3000        dashboard "Drone dynamics: live model"
 #
 # The API serves models/${SERVE_MODEL:-current} from the host (mounted, so src.autoretrain on
@@ -15,7 +17,7 @@ services:
   api:
     build: .
     image: drone-dynamics-api
-    ports: ["127.0.0.1:8000:8000"]
+    ports: ["127.0.0.1:${API_PORT:-8000}:8000"]   # API_PORT: if 8000 is taken (or reserved by Windows)
     environment:
       MODEL_DIR: /app/models/${SERVE_MODEL:-current}
       TRAFFIC_LOG: /app/data/traffic_compose.jsonl
@@ -35,7 +37,33 @@ services:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
       - prometheus-data:/prometheus
-    depends_on: [api]
+    depends_on: [api, alertmanager]
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    ports: ["127.0.0.1:9093:9093"]
+    volumes:
+      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./monitoring/secrets:/etc/alertmanager/secrets:ro   # optional: slack_webhook, smtp_password
+      - alertmanager-data:/alertmanager
+    depends_on: [alert-sink]
+    restart: unless-stopped
+
+  # receives Alertmanager's webhook; the API image has Python and src.alert_sink (stdlib only)
+  alert-sink:
+    image: drone-dynamics-api
+    command: ["python", "-m", "src.alert_sink", "--port", "9095", "--log", "/app/data/alerts.jsonl"]
+    volumes:
+      - ./data:/app/data
+    healthcheck:  # its own, not the image's (which checks the API)
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9095/', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+    depends_on: [api]   # built by the api service
     restart: unless-stopped
 
   grafana:
@@ -55,4 +83,5 @@ services:
 
 volumes:
   prometheus-data:
+  alertmanager-data:
   grafana-data:

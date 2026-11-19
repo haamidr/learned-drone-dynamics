@@ -19,8 +19,10 @@ WORKDIR /app
 COPY requirements-api.txt .
 RUN pip install -r requirements-api.txt
 
-# the API imports only these (src.serving loads torch lazily and never in onnx mode)
-COPY src/__init__.py src/api.py src/serving.py src/monitor.py src/model_store.py src/simulator.py src/
+# the API imports only these (src.serving loads torch lazily and never in onnx mode);
+# alert_sink is the compose stack's Alertmanager receiver, run from this image
+COPY src/__init__.py src/api.py src/serving.py src/monitor.py src/model_store.py src/simulator.py \
+     src/alert_sink.py src/
 # model.onnx (+ context.onnx) and onnx.json are what is served; model.pt is kept so the
 # export can be checked against it (and the folder is the same as everywhere else)
 COPY models/current/ models/current/

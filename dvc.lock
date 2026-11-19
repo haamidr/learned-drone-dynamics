@@ -1,0 +1,114 @@
+schema: '2.0'
+stages:
+  data:
+    cmd: python -m src.generate_data --n 0 --n-traj 2000 --mass-range 0.4 0.7 
+      --wind-max 1.0 0.0 --sensor-noise --seed 3 --out data/mass_wind_noisy.npz
+    deps:
+    - path: src/controller.py
+      hash: md5
+      md5: c3984f345d79cc3582dba8716bc30838
+      size: 1368
+    - path: src/generate_data.py
+      hash: md5
+      md5: d8143bb44e24c85b67eed176d7b0fd59
+      size: 5463
+    - path: src/simulator.py
+      hash: md5
+      md5: 510a480a00f35a6cb846a047c0dcc8f0
+      size: 1290
+    outs:
+    - path: data/mass_wind_noisy.npz
+      hash: md5
+      md5: 081ad43d4e2dd65141082e3585479c77
+      size: 12947066
+  train:
+    cmd:
+    - python -m src.train --config configs/experiments/hybrid_residual.json 
+      --data data/mass_wind_noisy.npz --seed 0 --run-name dvc-hybrid-residual
+    - python -m src.export_model dvc-hybrid-residual --out 
+      models/dvc/hybrid-residual
+    deps:
+    - path: data/mass_wind_noisy.npz
+      hash: md5
+      md5: 081ad43d4e2dd65141082e3585479c77
+      size: 12947066
+    - path: src/controller.py
+      hash: md5
+      md5: c3984f345d79cc3582dba8716bc30838
+      size: 1368
+    - path: src/evaluate.py
+      hash: md5
+      md5: 5b3106e7191b68c2565f0679a9a152b3
+      size: 6272
+    - path: src/export_model.py
+      hash: md5
+      md5: 110d59f6be1126aabe75be4a8fd46dc1
+      size: 3032
+    - path: src/model.py
+      hash: md5
+      md5: 1530cc6027523eeb460841e50277e222
+      size: 17105
+    - path: src/onnx_export.py
+      hash: md5
+      md5: 53de80646f83581bfa003181095cfae5
+      size: 4943
+    - path: src/simulator.py
+      hash: md5
+      md5: 510a480a00f35a6cb846a047c0dcc8f0
+      size: 1290
+    - path: src/train.py
+      hash: md5
+      md5: 2eb15079697b0938930866e833199f88
+      size: 11870
+    params:
+      configs/experiments/hybrid_residual.json:
+        batch_size: 256
+        epochs: 30
+        hidden_size: 128
+        history_len: 10
+        latent_dim: 4
+        learning_rate: 0.001
+        multistep_horizon: 10
+        multistep_weight: 0.01
+        num_layers: 3
+        physics_prior: true
+        residual_history: true
+        seed: 0
+        use_trajectories: true
+        val_frac: 0.1
+    outs:
+    - path: models/dvc/hybrid-residual
+      hash: md5
+      md5: f54ca11874bb9aaf81139ee415b8553c.dir
+      size: 392131
+      nfiles: 6
+  evaluate:
+    cmd: python -m src.score models/dvc/hybrid-residual --out 
+      results/metrics.json
+    deps:
+    - path: models/dvc/hybrid-residual
+      hash: md5
+      md5: f54ca11874bb9aaf81139ee415b8553c.dir
+      size: 392131
+      nfiles: 6
+    - path: src/evaluate.py
+      hash: md5
+      md5: 5b3106e7191b68c2565f0679a9a152b3
+      size: 6272
+    - path: src/experiments.py
+      hash: md5
+      md5: c9dd781f718e4e3cf3db38c8b0110927
+      size: 11217
+    - path: src/score.py
+      hash: md5
+      md5: 6219f2291cd6cbebde96ea6a7a1fd4ef
+      size: 1578
+    - path: src/simulator.py
+      hash: md5
+      md5: 510a480a00f35a6cb846a047c0dcc8f0
+      size: 1290
+    outs:
+    - path: results/metrics.json
+      hash: md5
+      md5: 16e52023c21924d8ddaca89e1660b9cd
+      size: 581

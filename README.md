@@ -186,6 +186,33 @@ only. Main findings (position error at 1 s, mean ± std):
   whole step (a likely explanation, not tested). Feeding the encoder the physics residuals
   recovered about half of the loss at 1 s.
 
+## Pipeline: DVC
+
+The shipped model (hybrid-residual, seed 0) is also a [DVC](https://dvc.org) pipeline,
+`dvc.yaml`: **data** (the 2000 mass-and-wind flights) → **train** (and export to
+`models/dvc/hybrid-residual`) → **evaluate** (`src/score.py`: test-flight error per
+condition and horizon, `results/metrics.json`). `dvc.lock` records the hash of every input,
+config value and output of the last run, so it is checked in with the code that made it.
+
+```bash
+pip install -r requirements-dvc.txt
+dvc repro               # runs only the stages whose code, config or inputs changed
+dvc status              # what is out of date, and why
+dvc metrics show        # results/metrics.json
+dvc exp run -S 'configs/experiments/hybrid_residual.json:epochs=40'   # try a change
+dvc metrics diff        # against the committed metrics
+```
+
+Run with nothing cached, the full pipeline took 12 min on a laptop CPU. It reproduced the data
+bit for bit (same hash as the file `src.experiments` generated) and the seed-0 run of
+`results/experiments.md` exactly: all 12 numbers (6 conditions, 1 s and 2.5 s) match to the
+hundredth of a cm. A second `dvc repro` skips all three stages.
+
+DVC keeps its cache in `.dvc/cache` (gitignored). There is no remote configured; to share
+data and models, add one (`dvc remote add -d storage s3://...`, or any path) and `dvc push`.
+`tests/test_pipeline.py` checks that the data stage uses the same arguments as
+`src.experiments`, that the stages chain, and the scorer.
+
 ## Control: model-predictive control with the learned models
 
 Does a better model fly better? `src.mpc` flies the drone from hover at (0, 5) m to
@@ -700,11 +727,12 @@ small per-step errors add up; a single noisy step does not show it.
 The API never stopped answering: retraining runs in its own process and `/reload` swaps the
 model between requests.
 
-## Dashboards and alerts: Prometheus and Grafana
+## Dashboards and alerts: Prometheus, Alertmanager and Grafana
 
 `docker-compose.yml` runs the API with Prometheus (scraping `/metrics` every 5 s, with
-alert rules) and Grafana (a provisioned dashboard, anonymous read-only access). All ports
-are bound to 127.0.0.1.
+alert rules), Alertmanager (sends the alerts) and Grafana (a provisioned dashboard,
+anonymous read-only access). All ports are bound to 127.0.0.1; if Windows has reserved
+port 8000 (Hyper-V does, in some ranges), set `API_PORT=18000`.
 
 ```bash
 docker compose up -d --build                         # serves models/current
@@ -736,9 +764,35 @@ Alert rules (`monitoring/alerts.yml`, checked by `promtool` in CI):
 | `DroneTrafficLogDropping` | traffic log records were lost in the last 5 min (retraining data) |
 | `DronePredictSlow` | 95th percentile time inside `/predict` above 25 ms for 2 min |
 
-In the run, `DroneModelDrift` and `DroneUnfamiliarConditions` fired and resolved; there is no
-Alertmanager, so they are shown, not sent. `tests/test_monitoring_config.py` checks that
-every metric the dashboard and the rules use is one the API exposes.
+In the run, `DroneModelDrift` and `DroneUnfamiliarConditions` fired and resolved.
+`tests/test_monitoring_config.py` checks that every metric the dashboard and the rules use is
+one the API exposes.
+
+**Notifications.** Alertmanager (`monitoring/alertmanager.yml`, http://127.0.0.1:9093)
+groups the alerts by name and sends them, firing and resolved, to a local webhook receiver
+(`src/alert_sink.py`, standard library only, run from the API image). It appends each alert to
+`data/alerts.jsonl` and prints it (`docker compose logs alert-sink`). While the API is down,
+`DroneApiDown` holds back the alerts that depend on its gauges (an inhibit rule). A run of the
+stack, with 45 flights of drifting traffic (the CI run) and then the API stopped for 70 s:
+
+```
+22:07:56  FIRING   DroneModelDrift (warning): Prediction error above the calibrated threshold
+22:08:51  FIRING   DroneApiDown (critical): The /predict API is not answering scrapes
+22:09:51  RESOLVED DroneApiDown (critical): The /predict API is not answering scrapes
+22:09:56  RESOLVED DroneModelDrift (warning): Prediction error above the calibrated threshold
+```
+
+The drift alert reached the receiver 10 s after the API raised its alarm (the batching wait),
+the outage 44 s after the stop (30 s `for:` plus scrapes). The restarted API has a fresh
+monitor, so the drift alert resolved with it.
+
+To get them in Slack: put an incoming-webhook URL in `monitoring/secrets/slack_webhook`
+(gitignored, mounted read-only) and uncomment the `slack` receiver and its two routes in
+`monitoring/alertmanager.yml`. `amtool config routes test` then sends warnings and critical
+alerts to both Slack and the local receiver. Email is the same, with an `email_configs`
+receiver and `auth_password_file: /etc/alertmanager/secrets/smtp_password`. CI checks the
+configuration with `amtool check-config`; `tests/test_alert_sink.py` tests the receiver and
+`tests/test_monitoring_config.py` that the alerts are routed to it.
 
 ## Continuous integration
 
@@ -746,13 +800,28 @@ every metric the dashboard and the rules use is one the API exposes.
 
 1. **Unit tests**: `pytest` with CPU-only torch.
 2. **Docker**: validates the monitoring stack (`docker compose config`, `promtool check
-   config` with the alert rules), trains a small model (`configs/ci.json`, ~1 min), registers it as
+   config` with the alert rules, `amtool check-config`), trains a small model (`configs/ci.json`, ~1 min), registers it as
    `@champion`, exports `@champion`, builds the image (printing its size), starts the
    container, checks that it serves with onnxruntime and has no torch, then checks the
    running service: `src.check_api` (predictions match the
    simulator, bad input is rejected), then 45 flights of `src.traffic` against it, which must
    calibrate the monitor and raise a drift alarm once the physics change. The monitor plot
    is uploaded as a build artifact.
+3. **Docs site**: `mkdocs build --strict` (fails on any broken link), uploaded as the
+   `docs-site` artifact.
+
+## Docs site
+
+The README, the model card and the result reports as a browsable site (Material for
+MkDocs). Nothing is written twice: `docs/gen_pages.py` builds the pages at build time,
+splitting this README into one page per section and pointing links to code and configs at
+GitHub.
+
+```bash
+pip install -r requirements-docs.txt
+mkdocs serve            # http://127.0.0.1:9000
+mkdocs build --strict   # static site in site/
+```
 
 ## Layout
 
@@ -786,8 +855,11 @@ every metric the dashboard and the rules use is one the API exposes.
 | `src/model_store.py` | swap a served model folder so a complete model is always readable |
 | `.github/workflows/ci.yml`, `configs/ci.json` | CI: tests, image build, checks on the running container |
 | `Dockerfile`, `requirements-api.txt` | API container (onnxruntime, no torch) |
-| `docker-compose.yml`, `monitoring/` | API + Prometheus (alert rules) + Grafana (dashboard) |
+| `docker-compose.yml`, `monitoring/` | API + Prometheus (alert rules) + Alertmanager + Grafana (dashboard) |
+| `src/alert_sink.py` | local receiver for Alertmanager's notifications (`data/alerts.jsonl`) |
 | `src/mpc.py`, `results/mpc.md` | model-predictive control with the learned models vs. PID |
 | `benchmarks/safe_control_gym/`, `results/safe_control_gym.md` | external benchmark: data, training, real-time iLQR planner, RL baselines, evaluation against the benchmark's controllers (container) |
 | `docs/model_card.md` | model card for the adaptive hybrid: intended use, data, results, limits |
+| `mkdocs.yml`, `docs/gen_pages.py`, `requirements-docs.txt` | docs site built from the README, model card and reports |
+| `dvc.yaml`, `dvc.lock`, `src/score.py`, `results/metrics.json` | DVC pipeline for the shipped model: data, training, test metrics |
 | `tests/` | simulator, model, training, API, drift and live-monitor tests |

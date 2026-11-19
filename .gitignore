@@ -7,3 +7,6 @@ mlruns/
 mlartifacts/
 mlflow.db
 models/
+monitoring/secrets/*
+!monitoring/secrets/README.md
+site/

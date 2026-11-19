@@ -1,0 +1,6 @@
+# The docs site (mkdocs.yml, docs/gen_pages.py): no torch needed. mkdocs is pinned to 1.x:
+# a planned mkdocs 2.0 drops support for existing themes and plugins.
+mkdocs==1.6.1
+mkdocs-material==9.7.7
+mkdocs-gen-files==0.6.1
+mkdocs-literate-nav==0.6.3

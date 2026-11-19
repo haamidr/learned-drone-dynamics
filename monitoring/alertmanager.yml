@@ -1,0 +1,36 @@
+# Alertmanager: groups the alerts Prometheus raises (monitoring/alerts.yml) and sends them.
+#
+# Every alert goes to the local sink (src.alert_sink, data/alerts.jsonl), firing and resolved.
+# To also get them in Slack, put an incoming-webhook URL in monitoring/secrets/slack_webhook
+# (gitignored) and uncomment the slack receiver and its route below; email works the same
+# way with email_configs (see the README).
+
+route:
+  receiver: local
+  group_by: [alertname]
+  group_wait: 10s        # wait this long to batch alerts that fire together
+  group_interval: 1m     # then send changes to a group at most this often
+  repeat_interval: 4h    # and remind while an alert keeps firing
+  # routes:
+  #   - receiver: slack
+  #     matchers: [severity =~ "warning|critical"]
+  #     continue: true   # go on to the next route: a matched child replaces the root receiver
+  #   - receiver: local  # so the local sink is listed again to keep getting everything
+
+receivers:
+  - name: local
+    webhook_configs:
+      - url: http://alert-sink:9095/alert
+        send_resolved: true
+  # - name: slack
+  #   slack_configs:
+  #     - api_url_file: /etc/alertmanager/secrets/slack_webhook
+  #       channel: "#drone-alerts"
+  #       send_resolved: true
+  #       title: '{{ .Status | toUpper }}: {{ .CommonLabels.alertname }}'
+  #       text: '{{ range .Alerts }}{{ .Annotations.summary }}{{ "\n" }}{{ end }}'
+
+# While the API is down, its drift and uncertainty gauges are stale: send only the outage.
+inhibit_rules:
+  - source_matchers: [alertname = DroneApiDown]
+    target_matchers: [alertname =~ "DroneModelDrift|DroneUnfamiliarConditions|DronePredictSlow|DroneTrafficLogDropping"]

@@ -1,0 +1,52 @@
+# The shipped model as a DVC pipeline: data -> train (+ export) -> test metrics.
+#
+#   dvc repro             # runs only the stages whose code, config or inputs changed
+#   dvc status            # which stages are out of date, and why
+#   dvc metrics show      # results/metrics.json (position error on the test flights, cm)
+#   dvc exp run -S 'configs/experiments/hybrid_residual.json:epochs=40'   # try a change
+#
+# dvc.lock records the hash of every dependency and output of the last run. The training
+# run is also logged to MLflow (run name dvc-hybrid-residual), as every training run is.
+
+stages:
+  data:
+    # the same dataset as src.experiments' "mass_wind_noisy" (fixed seed: identical everywhere)
+    cmd: >-
+      python -m src.generate_data --n 0 --n-traj 2000 --mass-range 0.4 0.7
+      --wind-max 1.0 0.0 --sensor-noise --seed 3 --out data/mass_wind_noisy.npz
+    deps:
+      - src/generate_data.py
+      - src/simulator.py
+      - src/controller.py
+    outs:
+      - data/mass_wind_noisy.npz
+
+  train:
+    cmd:
+      - python -m src.train --config configs/experiments/hybrid_residual.json --data data/mass_wind_noisy.npz --seed 0 --run-name dvc-hybrid-residual
+      - python -m src.export_model dvc-hybrid-residual --out models/dvc/hybrid-residual
+    deps:
+      - data/mass_wind_noisy.npz
+      - src/train.py
+      - src/model.py
+      - src/evaluate.py
+      - src/simulator.py
+      - src/controller.py
+      - src/export_model.py
+      - src/onnx_export.py
+    params:
+      - configs/experiments/hybrid_residual.json:
+    outs:
+      - models/dvc/hybrid-residual
+
+  evaluate:
+    cmd: python -m src.score models/dvc/hybrid-residual --out results/metrics.json
+    deps:
+      - models/dvc/hybrid-residual
+      - src/score.py
+      - src/experiments.py
+      - src/evaluate.py
+      - src/simulator.py
+    metrics:
+      - results/metrics.json:
+          cache: false   # small, kept in git, so `dvc metrics diff` works without the cache

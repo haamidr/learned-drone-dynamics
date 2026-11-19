@@ -1,0 +1,51 @@
+# Docs site from the README, the model card and the result reports (docs/gen_pages.py).
+#
+#   pip install -r requirements-docs.txt
+#   mkdocs serve            # http://127.0.0.1:9000 (8000 is the API's)
+#   mkdocs build --strict   # -> site/, fails on broken links (CI runs this)
+
+site_name: Learned Drone Dynamics
+site_description: Learned 2D quadrotor dynamics, served, monitored and retrained.
+repo_url: https://github.com/haamidr/learned-drone-dynamics
+repo_name: learned-drone-dynamics
+edit_uri: ""
+docs_dir: docs
+dev_addr: 127.0.0.1:9000
+exclude_docs: |
+  gen_pages.py
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - search.highlight
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle: {icon: material/weather-night, name: Dark mode}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle: {icon: material/weather-sunny, name: Light mode}
+
+plugins:
+  - search
+  - gen-files:
+      scripts: [docs/gen_pages.py]
+  - literate-nav:
+      nav_file: SUMMARY.md
+
+markdown_extensions:
+  - tables
+  - toc: {permalink: true}
+  - admonition
+  - pymdownx.highlight
+  - pymdownx.superfences
+
+validation:
+  links:
+    not_found: warn        # --strict turns warnings into errors
+    absolute_links: warn
+    unrecognized_links: warn
+    anchors: warn

@@ -1,0 +1,2 @@
+# The DVC pipeline (dvc.yaml), on top of requirements.txt: pip install -r requirements-dvc.txt
+dvc==3.67.1
