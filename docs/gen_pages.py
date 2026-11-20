@@ -79,7 +79,7 @@ def build():
     readme = split_readme((ROOT / "README.md").read_text(encoding="utf-8"))
     pages = {"README.md": "index.md", "docs/model_card.md": "model_card.md"}
     pages |= {f"results/{f}": f"results/{f}" for f in REPORTS}
-    for img in (ROOT / "results").glob("*.png"):
+    for img in sorted((ROOT / "results").glob("*.png")) + sorted((ROOT / "results").glob("*.gif")):
         pages[f"results/{img.name}"] = f"results/{img.name}"
         with mkdocs_gen_files.open(f"results/{img.name}", "wb") as f:
             f.write(img.read_bytes())

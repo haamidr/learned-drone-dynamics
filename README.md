@@ -29,6 +29,12 @@ retrained service. Planar (2D) quadrotor, in simulation.
   without torch; MLflow model registry; drift detection with automatic retraining;
   Prometheus, Alertmanager and Grafana; a DVC pipeline; a [model card](docs/model_card.md).
 
+![Our controller and the benchmark's MPC tracking the figure-8 under a side force](results/figure8.gif)
+
+*One episode of the benchmark table under a 0.08 N side force (30% of the drone's weight, more than
+in training): our controller in blue, the benchmark's nonlinear MPC in red. Seed 0 was fixed in
+advance, not picked. It is one of our weaker episodes (25.8 cm against our mean of 18.2 cm).*
+
 ![MPC distance to target](results/mpc.png)
 
 What did not work is reported too: the network's own Jacobians were too noisy for iLQR (the
@@ -322,6 +328,7 @@ docker run --rm -v "$PWD:/work" -w /work scg-bench python -m benchmarks.safe_con
 docker run --rm -v "$PWD:/work" -w /work scg-bench python -m benchmarks.safe_control_gym.train    # ~15 min
 docker run --rm -v "$PWD:/work" -w /work scg-bench python -m benchmarks.safe_control_gym.rl --algo ppo --variant nominal  # x4: ppo/sac, nominal/randomized; ~40 min (PPO), ~2 h (SAC)
 docker run --rm -v "$PWD:/work" -w /work scg-bench python -m benchmarks.safe_control_gym.run      # ~15 min
+docker run --rm -v "$PWD:/work" -w /work scg-bench python -m benchmarks.safe_control_gym.animate  # results/figure8.gif
 ```
 
 The model is `configs/experiments/hybrid_residual.json` unchanged, with the Crazyflie's nominal
