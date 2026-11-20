@@ -137,8 +137,8 @@ PID, LQR, Linear MPC and SAC are in the full table.
 - **Constants are part of the model.** A different drone needs its own physics constants
   (`"physics"` in the config) and data from it; the safe-control-gym model is a separate
   training run, not this model transferred.
-- **Real time** needs the compiled planner. In plain PyTorch, iLQR with this model took 30-40 ms
+- **Real time** needs a compiled planner. In plain PyTorch, iLQR with this model took 30-40 ms
   per 20 ms control step; with the backward pass in NumPy and the model's forward pass
-  compiled to ONNX, it takes 5.9 ms (median; 99th percentile 8.0 ms, never over 20 ms) on one
-  CPU thread. The sampling MPC on this repo's simulator (`src.mpc`) is not real time
+  compiled to ONNX, 6.4-6.6 ms; ported to C++ (`ilqr_cpp`, the network included), 0.82-0.87 ms
+  (median; 99th percentile under 2 ms) on one CPU thread, with the same tracking. The sampling MPC on this repo's simulator (`src.mpc`) is not real time
   (0.1-0.4 s per 0.05 s step).

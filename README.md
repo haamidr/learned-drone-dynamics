@@ -2,21 +2,57 @@
 
 [![CI](https://github.com/haamidr/learned-drone-dynamics/actions/workflows/ci.yml/badge.svg)](https://github.com/haamidr/learned-drone-dynamics/actions/workflows/ci.yml)
 
-Learn the dynamics of a planar (2D) quadrotor with a neural network, and measure how
-well it predicts one step ahead and over multi-step rollouts.
+A neural dynamics model of a quadrotor that infers its unknown mass and wind from the last
+half-second of flight, used inside model-predictive control (iLQR, and a sampling MPC),
+and run as a monitored,
+retrained service. Planar (2D) quadrotor, in simulation.
 
-State `x = [px, pz, vx, vz, phi, omega]`, input `u = [thrust_left, thrust_right]`.
-The ground-truth simulator integrates the equations of motion with RK4 at `dt = 0.05 s`.
-All physical constants live in `src/simulator.py`.
+**Key results**
 
-The served model (the adaptive hybrid) is described in its [model card](docs/model_card.md):
-intended use, training data, results and known limits.
+- **External benchmark** ([safe-control-gym](#external-benchmark-safe-control-gym), 2D
+  quadrotor figure-8 tracking): under side force it is the best controller. Its tracking
+  error is 26-39% lower than the benchmark's nonlinear MPC (16.5 vs 22.3 cm; 18.2 vs 29.9 cm
+  at a force outside its training range) and 26-32% lower than the best of the benchmark's
+  PPO and SAC retrained on the task, with no failed episodes. In still air it is level with
+  the MPC.
+- **Real time, in C++**: the iLQR planner (box-constrained, analytic Jacobians, closed-form QP,
+  the network included; Eigen + pybind11) plans each 20 ms control step in 0.82-0.87 ms median on
+  one CPU thread, 7-8x faster than its Python + ONNX version, with the same tracking.
+- **Adaptive control** ([MPC](#control-model-predictive-control-with-the-learned-models)):
+  with unknown mass and wind, MPC on the learned model holds the drone 1.3-1.9 cm from the
+  target, as close as an oracle that knows the true dynamics (1.2-1.5 cm). MPC on the
+  physics alone misses by 25-38 cm, a tuned PID by 8-12 cm.
+- **Prediction**: 0.6 cm position error 1 s ahead in 0-1 N of wind (1.1 cm with a heavier
+  drone), against 48-96 cm for the physics prior in the same conditions
+  ([model card](docs/model_card.md)).
+- **Engineering**: 128 tests; CI that trains, builds and checks the Docker image; ONNX serving
+  without torch; MLflow model registry; drift detection with automatic retraining;
+  Prometheus, Alertmanager and Grafana; a DVC pipeline; a [model card](docs/model_card.md).
+
+![MPC distance to target](results/mpc.png)
+
+What did not work is reported too: the network's own Jacobians were too noisy for iLQR (the
+planner linearises with the physics prior instead), an uncertainty penalty in MPC made
+control worse, and updrafts, absent from training, are a blind spot that the ensemble's
+uncertainty does not reveal.
+
+**Contents.** The model: [data](#data), [model and training](#model-and-training),
+[evaluation](#evaluation). Control: [MPC](#control-model-predictive-control-with-the-learned-models),
+[external benchmark](#external-benchmark-safe-control-gym). Operations:
+[serving](#serving-predict-api), [ensemble and uncertainty](#ensemble-and-uncertainty),
+[drift and retraining](#drift-detection-and-automatic-retraining),
+[dashboards and alerts](#dashboards-and-alerts-prometheus-alertmanager-and-grafana),
+[CI](#continuous-integration). There is also a [docs site](#docs-site) built from this README.
+
+**Conventions.** State `x = [px, pz, vx, vz, phi, omega]`, input
+`u = [thrust_left, thrust_right]`. The ground-truth simulator integrates the equations of
+motion with RK4 at `dt = 0.05 s`; all physical constants live in `src/simulator.py`.
 
 ## Setup
 
 ```bash
-python -m venv .venv
-.venv\Scripts\activate        # Windows (source .venv/bin/activate on macOS/Linux)
+python3 -m venv .venv
+source .venv/bin/activate     # Linux, macOS (Windows: .venv\Scripts\activate)
 pip install -r requirements.txt
 ```
 
@@ -292,7 +328,7 @@ The model is `configs/experiments/hybrid_residual.json` unchanged, with the Craz
 constants for its physics prior (`"physics"` in the config). It is trained on 600 episodes of
 the benchmark's simulator flown by its PID, with random mass, side force and reference, and
 never told the mass or the force. Our planner is box-constrained iLQR with the benchmark MPC's
-cost and horizon, real time on one CPU thread.
+cost and horizon, in C++, real time on one CPU thread.
 
 Position RMSE, cm, 10 episodes per cell (same starts for every controller), mean over episodes
 that did not leave the flight area; full table and notes in
@@ -336,12 +372,22 @@ that did not leave the flight area; full table and notes in
   worse than physics only: a network's derivatives are noisy even where its values are right.
   So the model predicts the plan and the prior supplies the derivatives. Tuned on nominal
   conditions only (seeds 100-102); the table is seeds 0-9.
-- **Real time.** Each 20 ms control step is planned in 5.9 ms (median; 99th percentile 8.0 ms,
-  never over 20 ms) on one CPU thread for the hybrid. The iLQR backward pass runs in NumPy with
-  closed-form prior Jacobians and a closed-form 2-thrust box QP. The model's 20-step forward
-  pass for all 5 line-search step sizes is one ONNX graph (onnxruntime), compiled when the
-  controller starts and checked to give the same tracking as PyTorch. It was 30-40 ms per step
-  in plain PyTorch.
+- **Real time, in C++.** The planner runs in C++ ([`ilqr_cpp/`](ilqr_cpp/): Eigen, exposed to
+  Python with pybind11). That covers the whole control step: the context encoder, the model's
+  network, the backward pass with closed-form prior Jacobians and a closed-form 2-thrust box QP,
+  and the line search. With the hybrid it plans each 20 ms step in 0.82-0.87 ms (median; 99th
+  percentile 1.3-1.8 ms) on one CPU thread, physics only in 0.13 ms. The first version,
+  NumPy for iLQR and the model's forward pass compiled to one ONNX graph, took 6.4-6.6 ms in the
+  same run: the port is 7-8x faster with the hybrid and 36-41x with physics only. Plain
+  PyTorch took 30-40 ms. The two planners track the same: run side by side on the 100 episodes,
+  mean RMSE per condition agrees within 0.02 cm (single episodes within 1.35 cm, float rounding
+  grown over 300 closed-loop steps). Tests check the C++ model, context encoder and whole plans
+  against the Python reference (`src/ilqr.py`) to float precision; CI builds the module and
+  runs them.
+
+```bash
+docker run --rm -v "$PWD:/work" -w /work/ilqr_cpp scg-bench python setup.py build_ext --inplace  # once
+```
 
 ## Serving: `/predict` API
 
@@ -859,6 +905,7 @@ mkdocs build --strict   # static site in site/
 | `src/alert_sink.py` | local receiver for Alertmanager's notifications (`data/alerts.jsonl`) |
 | `src/mpc.py`, `results/mpc.md` | model-predictive control with the learned models vs. PID |
 | `benchmarks/safe_control_gym/`, `results/safe_control_gym.md` | external benchmark: data, training, real-time iLQR planner, RL baselines, evaluation against the benchmark's controllers (container) |
+| `src/ilqr.py`, `ilqr_cpp/` | the iLQR planner: Python reference, and its C++ port (Eigen, pybind11) that the benchmark runs |
 | `docs/model_card.md` | model card for the adaptive hybrid: intended use, data, results, limits |
 | `mkdocs.yml`, `docs/gen_pages.py`, `requirements-docs.txt` | docs site built from the README, model card and reports |
 | `dvc.yaml`, `dvc.lock`, `src/score.py`, `results/metrics.json` | DVC pipeline for the shipped model: data, training, test metrics |

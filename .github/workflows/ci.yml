@@ -28,7 +28,14 @@ jobs:
         run: |
           pip install torch==2.14.1+cpu --extra-index-url "$TORCH_INDEX"
           pip install -r requirements.txt --extra-index-url "$TORCH_INDEX"
+      - name: Build the C++ planner (ilqr_cpp)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y --no-install-recommends libeigen3-dev
+          pip install pybind11==3.0.1 "setuptools>=64"
+          cd ilqr_cpp && python setup.py build_ext --inplace
       - name: Run tests
+        env:
+          REQUIRE_ILQR_CPP: "1"  # the C++ tests must run here, not skip
         run: python -m pytest -q
 
   docs:

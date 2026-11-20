@@ -10,3 +10,9 @@ models/
 monitoring/secrets/*
 !monitoring/secrets/README.md
 site/
+
+# ilqr_cpp build output
+ilqr_cpp/build/
+ilqr_cpp/*.egg-info/
+ilqr_cpp/_ilqr*.so
+ilqr_cpp/_ilqr*.pyd

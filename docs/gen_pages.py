@@ -60,6 +60,8 @@ def rewrite(text, src, page, pages):
     """Rewrite the links in `text` (from repo file `src`) for the site page `page`."""
     def fix(m):
         label, target = m.groups()
+        if src + target in pages:  # a README section anchor: the README is split into pages
+            return f"{label}({posixpath.relpath(pages[src + target], posixpath.dirname(page) or '.')})"
         if re.match(r"[a-z]+:|#|/", target):
             return m.group(0)
         path, _, anchor = target.partition("#")
@@ -82,6 +84,8 @@ def build():
         with mkdocs_gen_files.open(f"results/{img.name}", "wb") as f:
             f.write(img.read_bytes())
 
+    # GitHub's heading anchors are the same slugs as the page names
+    pages |= {f"README.md#{slug(t)}": f"{slug(t)}.md" for t, _ in readme if t is not None}
     section_pages = {}
     for title, body in readme:
         page = "index.md" if title is None else f"{slug(title)}.md"

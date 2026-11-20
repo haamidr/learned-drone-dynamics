@@ -49,11 +49,10 @@ def make_controller(name, f, model_dir):
         from benchmarks.safe_control_gym.rl import RLPolicy
         return RLPolicy(f, RL_POLICIES[name])
     from benchmarks.safe_control_gym.ours import LearnedMPC
-    if name == "Ours: iLQR-MPC, physics only":
-        return LearnedMPC(f)
-    if name == "Ours: iLQR-MPC, adaptive hybrid":
-        return LearnedMPC(f, model_dir=model_dir)
-    raise ValueError(name)
+    if name not in OURS:
+        raise ValueError(name)
+    learned, backend = OURS[name]
+    return LearnedMPC(f, model_dir=model_dir if learned else None, backend=backend)
 
 
 def evaluate(name, fx, mass, episodes, model_dir):
@@ -80,8 +79,14 @@ def evaluate(name, fx, mass, episodes, model_dir):
 
 RL_POLICIES = {"PPO, nominal": "models/scg-rl/ppo-nominal", "PPO, randomized": "models/scg-rl/ppo-randomized",
                "SAC, nominal": "models/scg-rl/sac-nominal", "SAC, randomized": "models/scg-rl/sac-randomized"}
-CONTROLLERS = ["PID", "LQR", "Linear MPC", "MPC (nonlinear)", *RL_POLICIES,
-               "Ours: iLQR-MPC, physics only", "Ours: iLQR-MPC, adaptive hybrid"]
+# ours: (learned model?, planner backend). The C++ planner is ours; the Python + ONNX one is
+# the same algorithm, run for the timing comparison (and to show the port changes nothing).
+OURS = {"Ours: iLQR-MPC, physics only": (False, "cpp"), "Ours: iLQR-MPC, adaptive hybrid": (True, "cpp"),
+        "Ours, Python + ONNX planner: physics only": (False, "onnx"),
+        "Ours, Python + ONNX planner: adaptive hybrid": (True, "onnx")}
+CONTROLLERS = ["PID", "LQR", "Linear MPC", "MPC (nonlinear)", *RL_POLICIES, *OURS]
+SAME_AS = {"Ours: iLQR-MPC, physics only": "Ours, Python + ONNX planner: physics only",
+           "Ours: iLQR-MPC, adaptive hybrid": "Ours, Python + ONNX planner: adaptive hybrid"}
 
 
 NOTES = """How to read it:
@@ -109,8 +114,10 @@ NOTES = """How to read it:
   predicted by the model, the backward pass uses the prior's derivatives (the learned model's
   own were too noisy for iLQR).
 - The planner was tuned on nominal conditions only, on seeds 100-102; these are seeds 0-9.
-- Ours plans each 20 ms control step within the step on one CPU thread: NumPy for iLQR, the
-  model's 20-step forward pass compiled to ONNX (onnxruntime). Planning time per step below.
+- Ours plans each 20 ms control step within the step on one CPU thread, in C++ (ilqr_cpp:
+  Eigen, pybind11; the model's network and context encoder included). The first version,
+  NumPy for iLQR with the model's forward pass compiled to ONNX, is the same algorithm and
+  is run alongside for the timing comparison below.
 """
 
 
@@ -118,7 +125,7 @@ def report(results, episodes, out_md):
     conds = [c[0] for c in CONDITIONS]
     inside = {c[0]: c[3] for c in CONDITIONS}
     cell = {(r["condition"], r["controller"]): r for r in results}
-    names = [n for n in CONTROLLERS if any((c, n) in cell for c in conds)]
+    names = [n for n in CONTROLLERS if n not in SAME_AS.values() and any((c, n) in cell for c in conds)]
 
     def fmt(r):
         if r is None:
@@ -146,9 +153,19 @@ def report(results, episodes, out_md):
     if timed:
         lines += ["Planning time per control step (budget 20 ms at 50 Hz), one CPU thread:", "",
                   "| controller | condition | median ms | 99th percentile ms | steps within 20 ms |", "|---|---|---|---|---|"]
-        lines += [f"| {r['controller']} | {r['condition']} | {r['plan_ms_median']:.1f} | {r['plan_ms_p99']:.1f} | "
+        lines += [f"| {r['controller']} | {r['condition']} | {r['plan_ms_median']:.2f} | {r['plan_ms_p99']:.2f} | "
                   f"{r['plan_within_20ms'] * 100:.1f}% |" for r in timed]
         lines.append("")
+    pairs = [(cell[(c, a)], cell[(c, b)]) for a, b in SAME_AS.items() for c in conds
+             if (c, a) in cell and (c, b) in cell]
+    if pairs:
+        diffs = np.abs(np.concatenate([np.subtract(p["rmse_all"], q["rmse_all"]) for p, q in pairs])) * 100
+        mean_gap = max(abs(p["rmse"] - q["rmse"]) for p, q in pairs) * 100
+        speed = [q["plan_ms_median"] / p["plan_ms_median"] for p, q in pairs]
+        lines += [f"The C++ planner and the Python + ONNX one on the same {len(diffs)} episodes: mean RMSE per "
+                  f"condition within {mean_gap:.2f} cm, failures the same; single episodes differ by "
+                  f"{diffs.mean():.2f} cm on average, {diffs.max():.2f} cm at most (float rounding, grown over "
+                  f"300 closed-loop steps). C++ is {min(speed):.0f}-{max(speed):.0f}x faster (median planning time).", ""]
     lines.append(NOTES)
     Path(out_md).write_text("\n".join(lines), encoding="utf-8")
     print("\n".join(lines))

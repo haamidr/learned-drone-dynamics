@@ -29,3 +29,8 @@ RUN pip install mlflow==3.18.0 onnx==1.23.2 onnxruntime==1.23.2
 
 # fail the build if CUDA libraries got in anyway
 RUN ! pip list 2>/dev/null | grep -i nvidia
+
+# the C++ planner (ilqr_cpp/): Eigen headers and pybind11; built from the mounted repo with
+#   docker run --rm -v "$PWD:/work" -w /work/ilqr_cpp scg-bench python setup.py build_ext --inplace
+RUN apt-get update && apt-get install -y --no-install-recommends libeigen3-dev \
+    && rm -rf /var/lib/apt/lists/* && pip install pybind11==3.0.1
