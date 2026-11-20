@@ -14,7 +14,8 @@ retrained service. Planar (2D) quadrotor, in simulation.
   error is 26-39% lower than the benchmark's nonlinear MPC (16.5 vs 22.3 cm; 18.2 vs 29.9 cm
   at a force outside its training range) and 26-32% lower than the best of the benchmark's
   PPO and SAC retrained on the task, with no failed episodes. In still air it is level with
-  the MPC.
+  the MPC. **In 3D** ([12 states, 4 rotors](#external-benchmark-in-3d-safe-control-gym-3d-quadrotor)) the same
+  holds: 23-38% better than the nonlinear MPC under wind, level without.
 - **Real time, in C++**: the iLQR planner (box-constrained, analytic Jacobians, closed-form QP,
   the network included; Eigen + pybind11) plans each 20 ms control step in 0.82-0.87 ms median on
   one CPU thread, 7-8x faster than its Python + ONNX version, with the same tracking.
@@ -25,7 +26,7 @@ retrained service. Planar (2D) quadrotor, in simulation.
 - **Prediction**: 0.6 cm position error 1 s ahead in 0-1 N of wind (1.1 cm with a heavier
   drone), against 48-96 cm for the physics prior in the same conditions
   ([model card](docs/model_card.md)).
-- **Engineering**: 128 tests; CI that trains, builds and checks the Docker image; ONNX serving
+- **Engineering**: 139 tests; CI that trains, builds and checks the Docker image; ONNX serving
   without torch; MLflow model registry; drift detection with automatic retraining;
   Prometheus, Alertmanager and Grafana; a DVC pipeline; a [model card](docs/model_card.md).
 
@@ -44,7 +45,7 @@ uncertainty does not reveal.
 
 **Contents.** The model: [data](#data), [model and training](#model-and-training),
 [evaluation](#evaluation). Control: [MPC](#control-model-predictive-control-with-the-learned-models),
-[external benchmark](#external-benchmark-safe-control-gym). Operations:
+[external benchmark](#external-benchmark-safe-control-gym), [in 3D](#external-benchmark-in-3d-safe-control-gym-3d-quadrotor). Operations:
 [serving](#serving-predict-api), [ensemble and uncertainty](#ensemble-and-uncertainty),
 [drift and retraining](#drift-detection-and-automatic-retraining),
 [dashboards and alerts](#dashboards-and-alerts-prometheus-alertmanager-and-grafana),
@@ -395,6 +396,60 @@ that did not leave the flight area; full table and notes in
 ```bash
 docker run --rm -v "$PWD:/work" -w /work/ilqr_cpp scg-bench python setup.py build_ext --inplace  # once
 ```
+
+## External benchmark in 3D: safe-control-gym 3D quadrotor
+
+The same comparison on the benchmark's **3D** quadrotor
+([`benchmarks/safe_control_gym_3d/`](benchmarks/safe_control_gym_3d/)): 12 states (position,
+velocity, Z-Y-X Euler angles, body rates), four rotor thrusts, and the official 3D tracking task,
+a 0.75 m figure-8 tilted out of the x-z plane with random starts in every axis and attitude.
+Forces are now horizontal in any direction; a force along y pushes partly across the tilted
+figure-8.
+
+```bash
+docker run --rm -v "$PWD:/work" -w /work scg-bench python -m benchmarks.safe_control_gym_3d.collect  # 800 episodes, ~7 min
+docker run --rm -v "$PWD:/work" -w /work scg-bench python -m benchmarks.safe_control_gym_3d.train    # ~15 min
+docker run --rm -v "$PWD:/work" -w /work scg-bench python -m benchmarks.safe_control_gym_3d.run      # ~15 min
+```
+
+Position RMSE, cm, 10 episodes per cell, same starts for every controller
+([results/safe_control_gym_3d.md](results/safe_control_gym_3d.md)):
+
+| controller | nominal | wind 0.05 N, x | wind 0.05 N, y | mass +15% | mass +15%, wind 0.03 N, x | wind 0.08 N, x (outside training) |
+|---|---|---|---|---|---|---|
+| PID (benchmark) | 22.5 | 24.7 (1 failed) | 28.4 (4 failed) | 22.7 | 23.4 | 24.4 (8 of 10 failed) |
+| LQR (benchmark) | 33.6 | 54.3 | 68.6 | 33.6 | 40.3 | 75.2 |
+| Linear MPC (benchmark) | 22.5 | 31.2 (1 failed) | 36.0 | 22.7 | 26.3 | 39.3 (1 failed) |
+| MPC, nonlinear (benchmark) | **18.9** | 26.0 | 28.8 | **18.9** | 21.1 | 33.4 |
+| ours, physics only | 20.1 | 28.0 | 31.6 | 20.0 | 22.3 | 36.4 |
+| **ours, adaptive hybrid** | 20.1 | **19.9** | **22.0** | 19.4 | **19.0** | **20.6** |
+
+- **The 2D result holds in 3D.** Under wind the adaptive hybrid is 23-38% better than the
+  benchmark's nonlinear MPC (19.9 vs 26.0 cm along x, 22.0 vs 28.8 cm along y, 20.6 vs 33.4 cm
+  at 0.08 N, outside its training range), 10% with extra mass and light wind, and level without
+  wind (1.2 cm behind in still air, 0.5 cm with the heavier drone). It stays at 19-22 cm in every
+  condition and fails no episode; the PID fails 8 of 10 at 0.08 N. The same planner on the
+  physics alone is 1-3 cm behind the MPC everywhere, so the learned model makes the difference.
+- **Nothing was tuned for 3D.** The model is the repo's `hybrid_residual` config with
+  `"system": "quadrotor3d"`; the planner keeps the 2D horizon, iterations, line search and the
+  benchmark MPC's cost.
+- **One fix to the data was needed.** Euler angles are singular at 90 degrees of pitch. Episodes
+  in which the data-collecting PID crashed end in near-vertical states, where the prior's
+  1/cos(pitch) terms explode, and yaw wraps at ±π. A first model trained on those collapsed
+  (multi-step loss 2.5e4, constant predictions). Unwrapping yaw and dropping windows outside the
+  flight envelope (tilt over 1 rad or body rates over 10 rad/s: 6% of windows) fixed it.
+- **The planner, generalised.** `src/model.py` gained a `System` (planar or 3D: sizes, physics
+  prior, constants), so the same model classes, training and ONNX export serve both. The C++
+  planner is one template over the system: the 3D prior's derivatives come from automatic
+  differentiation (Eigen AutoDiff) of the same templated physics step, and the four-thrust box
+  QP is solved by projected Newton (Tassa et al. 2014) instead of the 2D closed form. Tests
+  check the 3D physics against the benchmark's own symbolic model (to 1e-13), the derivatives
+  against autograd, the QP against its optimality conditions, and whole C++ plans against the
+  Python planner. It plans each 3D step in 0.92 ms median (99th percentile 1.6 ms) on one CPU
+  thread.
+- **Not compared:** the benchmark's own iLQR, which learns one control sequence from repeated
+  runs of the episode on the true system (a different setting from feedback control of unseen
+  starts), and RL (retraining PPO and SAC for 3D takes hours; see the 2D table).
 
 ## Serving: `/predict` API
 
@@ -912,7 +967,8 @@ mkdocs build --strict   # static site in site/
 | `src/alert_sink.py` | local receiver for Alertmanager's notifications (`data/alerts.jsonl`) |
 | `src/mpc.py`, `results/mpc.md` | model-predictive control with the learned models vs. PID |
 | `benchmarks/safe_control_gym/`, `results/safe_control_gym.md` | external benchmark: data, training, real-time iLQR planner, RL baselines, evaluation against the benchmark's controllers (container) |
-| `src/ilqr.py`, `ilqr_cpp/` | the iLQR planner: Python reference, and its C++ port (Eigen, pybind11) that the benchmark runs |
+| `benchmarks/safe_control_gym_3d/`, `results/safe_control_gym_3d.md` | the same benchmark on the 3D quadrotor (12 states, 4 rotors) |
+| `src/ilqr.py`, `ilqr_cpp/` | the iLQR planner (2D and 3D): Python reference, and its C++ port (Eigen, pybind11) that the benchmarks run |
 | `docs/model_card.md` | model card for the adaptive hybrid: intended use, data, results, limits |
 | `mkdocs.yml`, `docs/gen_pages.py`, `requirements-docs.txt` | docs site built from the README, model card and reports |
 | `dvc.yaml`, `dvc.lock`, `src/score.py`, `results/metrics.json` | DVC pipeline for the shipped model: data, training, test metrics |

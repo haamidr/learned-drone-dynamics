@@ -41,13 +41,20 @@ def serving_info(model):
             "default_context": model.default_context.tolist() if model.history_len else None,
             "fixed_wind": {}}
     norm = getattr(model, "out_norm", None)
-    info["delta_std"] = norm.std.tolist() if norm is not None else [1.0] * 6
+    info["delta_std"] = norm.std.tolist() if norm is not None else [1.0] * _system(model).state_dim
     if info["needs_wind"]:
         # wind components that never varied in training (e.g. wz with --wind-max 1.0 0.0):
         # their normalizer std is clamped to ~0, so any other value is amplified ~1e6 times
         mean, std = model.in_norm.mean[-2:].tolist(), model.in_norm.std[-2:].tolist()
         info["fixed_wind"] = {str(i): mean[i] for i in range(2) if std[i] <= 1e-5}
     return info
+
+
+def _system(model):
+    """The model's System (planar or 3D); an ensemble's is its members'."""
+    from src.model import get_system
+    inner = model.members[0] if hasattr(model, "members") else model
+    return getattr(inner, "system", get_system())
 
 
 class _Step(torch.nn.Module):
@@ -85,14 +92,17 @@ def write_onnx(model, folder):
     model = model.eval()
     info = serving_info(model)
     C, K = info["context_dim"], info["history_len"]
-    args, inputs = [torch.zeros(1, 6), torch.full((1, 2), 2.45)], ["state", "thrusts"]
+    sys_ = _system(model)
+    nx, nu = sys_.state_dim, sys_.input_dim
+    u0 = 2.45 if sys_.name == "planar" else 0.07  # any thrust; roughly hover (trace input only)
+    args, inputs = [torch.zeros(1, nx), torch.full((1, nu), u0)], ["state", "thrusts"]
     if C:
         args.append(torch.zeros(1, C))
         inputs.append("context")
     outputs = ["next_state", "uncertainty"] if info["ensemble"] else ["next_state"]
     _export(_Step(model), tuple(args), folder / "model.onnx", inputs, outputs)
     if K:
-        _export(_Context(model), (torch.zeros(1, K + 1, 6), torch.full((1, K, 2), 2.45)),
+        _export(_Context(model), (torch.zeros(1, K + 1, nx), torch.full((1, K, nu), u0)),
                 folder / "context.onnx", ["hist_states", "hist_thrusts"], ["context"])
     info.update(format=1, opset=OPSET, inputs=inputs, outputs=outputs,
                 model_pt_sha256=file_sha256(folder / "model.pt"))

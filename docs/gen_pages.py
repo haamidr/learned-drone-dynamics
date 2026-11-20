@@ -24,7 +24,8 @@ GROUPS = {
     "Models": ["Data", "Model and training", "Evaluation", "Reproducing all experiments",
                "Pipeline: DVC"],
     "Control": ["Control: model-predictive control with the learned models",
-                "External benchmark: safe-control-gym"],
+                "External benchmark: safe-control-gym",
+                "External benchmark in 3D: safe-control-gym 3D quadrotor"],
     "Operations": ["Serving: `/predict` API", "Ensemble and uncertainty",
                    "Drift detection and automatic retraining", "Live monitoring of API traffic",
                    "Dashboards and alerts: Prometheus, Alertmanager and Grafana",
@@ -34,6 +35,7 @@ GROUPS = {
 REPORTS = {  # results/<file>: navigation title
     "experiments.md": "Prediction experiments", "mpc.md": "MPC on this repo's simulator",
     "uncertainty.md": "Ensemble uncertainty", "safe_control_gym.md": "safe-control-gym benchmark",
+    "safe_control_gym_3d.md": "safe-control-gym benchmark, 3D",
 }
 
 

@@ -152,3 +152,104 @@ def test_rejects_bad_shapes():
     hybrid = ilqr_cpp.dynamics_from_torch(MODELS["history-hybrid"]())
     with pytest.raises(ValueError):
         hybrid.predict(np.zeros(6), np.zeros(2), np.zeros(3, np.float32))  # context_dim is 4
+
+
+# --- 3D quadrotor: the same checks for Dynamics3D / Planner3D -----------------------------------
+
+from src.ilqr import box_qp_newton, prior_jacobians_3d  # noqa: E402
+from src.model import PHYSICS_3D, physics_step_3d  # noqa: E402
+
+HOVER_3D = PHYSICS_3D["mass"] * PHYSICS_3D["g"] / 4
+LO_3D, HI_3D = np.full(4, 0.028), np.full(4, 0.148)
+
+MODELS_3D = {
+    "physics": lambda: PhysicsDynamics(system="quadrotor3d"),
+    "hybrid": lambda: randomize(DynamicsMLP(hidden_size=32, physics_prior=True, system="quadrotor3d"), 5),
+    "history-hybrid": lambda: randomize(HistoryDynamics(history_len=10, latent_dim=4, hidden_size=32,
+                                                        physics_prior=True, residual_history=True,
+                                                        system="quadrotor3d"), 6),
+    "history": lambda: randomize(HistoryDynamics(history_len=5, latent_dim=3, hidden_size=32, num_layers=2,
+                                                 system="quadrotor3d"), 7),
+}
+
+
+def states_3d(rng, n):
+    x = rng.normal(size=(n, 12)) * [0.5, 0.5, 0.3, 0.3, 0.3, 0.3, 0.15, 0.15, 0.3, 0.5, 0.5, 0.5]
+    x[:, 2] += 1.0
+    return x
+
+
+def test_3d_physics_jacobians_and_qp_match_python():
+    rng = np.random.default_rng(10)
+    p = ilqr_cpp.physics3d(PHYSICS_3D)
+    X, U = states_3d(rng, 8), rng.uniform(0.03, 0.12, (8, 4))
+    A_ref, B_ref = prior_jacobians_3d(X, U, PHYSICS_3D)
+    for k in range(8):
+        nxt = physics_step_3d(torch.tensor(X[k]), torch.tensor(U[k]), PHYSICS_3D).numpy()
+        np.testing.assert_allclose(ilqr_cpp.physics_step_3d(p, X[k], U[k]), nxt, rtol=1e-13, atol=1e-13)
+        A, B = ilqr_cpp.prior_jacobian_3d(p, X[k], U[k])
+        np.testing.assert_allclose(A, A_ref[k], rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(B, B_ref[k], rtol=1e-11, atol=1e-11)
+    for _ in range(200):
+        M = rng.normal(size=(4, 4))
+        H, g = M @ M.T + 0.1 * np.eye(4), rng.normal(size=4) * 3
+        lo, hi = -rng.uniform(0, 2, 4), rng.uniform(0, 2, 4)
+        d, free = ilqr_cpp.box_qp_3d(H, g, lo, hi)
+        d_ref, free_ref = box_qp_newton(H, g, lo, hi)
+        np.testing.assert_allclose(d, d_ref, rtol=1e-9, atol=1e-10)
+        assert list(free) == list(free_ref)
+
+
+@pytest.mark.parametrize("name", MODELS_3D)
+def test_3d_prediction_and_context_match_torch(name):
+    model, rng = MODELS_3D[name](), np.random.default_rng(11)
+    dyn = ilqr_cpp.dynamics_from_torch(model)
+    assert isinstance(dyn, ilqr_cpp.Dynamics3D)
+    X, U = states_3d(rng, 20), rng.uniform(0.03, 0.12, (20, 4))
+    ctx = context_of(model, rng)
+    with torch.no_grad():
+        c = None if ctx is None else ctx.expand(20, -1)
+        ref = model(torch.tensor(X, dtype=torch.float32), torch.tensor(U, dtype=torch.float32), c).double().numpy()
+    c = np.zeros(0, np.float32) if ctx is None else ctx[0].numpy()
+    got = np.array([dyn.predict(X[i], U[i], c) for i in range(20)])
+    np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-5)
+    if getattr(model, "history_len", 0):
+        K = model.history_len
+        hs, ha = states_3d(rng, K + 1), rng.uniform(0.03, 0.12, (K, 4))
+        with torch.no_grad():
+            ref_c = model.make_context(torch.tensor(hs, dtype=torch.float32)[None],
+                                       torch.tensor(ha, dtype=torch.float32)[None])[0].numpy()
+        np.testing.assert_allclose(dyn.context(hs, ha), ref_c, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("name", ["physics", "hybrid", "history-hybrid"])
+def test_3d_plan_matches_python_ilqr(name):
+    model, rng = MODELS_3D[name](), np.random.default_rng(12)
+    H = 20
+    uses_ctx = bool(getattr(model, "history_len", 0))
+    fp = forward_pass_module(model, H, HOVER_3D, uses_ctx, system="quadrotor3d")
+    lo, hi = torch.tensor(LO_3D, dtype=torch.float32), torch.tensor(HI_3D, dtype=torch.float32)
+    _, planner = ilqr_cpp.planner_for(model, PHYSICS_3D, H, 2, HOVER_3D, LO_3D, HI_3D)
+    t = np.arange(1, H + 1) * 0.02
+    moved = 0.0
+    for trial in range(4):
+        x0 = states_3d(rng, 1)[0] * 0.3
+        x0[2] += 0.7
+        ref = np.zeros((H, 12))
+        ref[:, 0], ref[:, 1], ref[:, 2] = 0.2 * np.sin(2 * t + trial), 0.1 * np.cos(t), 1.0 + 0.1 * np.cos(2 * t)
+        U0 = (np.full((H, 4), HOVER_3D) + rng.normal(size=(H, 4)) * 0.002).astype(np.float32).astype(np.float64)
+        ctx = context_of(model, rng)
+        c = torch.zeros(1, 1) if ctx is None else ctx
+
+        def forward_pass(x0_, X, U, K, d, ref_, ctx_):
+            return fp(x0_, X, U, K, d, ref_, c, lo, hi)
+
+        with torch.no_grad():
+            U_ref = plan(forward_pass, PHYSICS_3D, torch.tensor(x0, dtype=torch.float32),
+                         torch.tensor(U0, dtype=torch.float32), torch.tensor(ref, dtype=torch.float32),
+                         c, HOVER_3D, LO_3D, HI_3D, iters=2, system="quadrotor3d").double().numpy()
+        U = planner.plan(x0, U0, ref, np.zeros(0, np.float32) if ctx is None else ctx[0].numpy())
+        assert U.shape == (H, 4) and np.all(U >= LO_3D - 1e-12) and np.all(U <= HI_3D + 1e-12)
+        np.testing.assert_allclose(U, U_ref, rtol=1e-3, atol=1e-5)
+        moved = max(moved, np.abs(U - U0).max())
+    assert moved > 1e-3  # the plans really changed (the test is not trivially satisfied)

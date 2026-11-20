@@ -112,6 +112,12 @@ Under side force it is the best controller in the benchmark (26-39% better than 
 benchmark's MPC, 26-32% better than the best RL policy); without it, level with the MPC.
 PID, LQR, Linear MPC and SAC are in the full table.
 
+**In 3D.** The same config with `"system": "quadrotor3d"` (12 states, 4 rotors), trained on
+the benchmark's 3D simulator, on its 3D figure-8 task (results/safe_control_gym_3d.md): 23-38%
+better than the benchmark's nonlinear MPC under horizontal wind (19.9 vs 26.0 cm along x, 22.0
+vs 28.8 along y, 20.6 vs 33.4 at 0.08 N, outside training), 10% with extra mass and light
+wind, level without wind; 19-22 cm in every condition, no failed episode.
+
 ## Ethical considerations
 
 - Simulation only, no personal data. The risk is misuse as if it were validated for real
@@ -134,6 +140,9 @@ PID, LQR, Linear MPC and SAC are in the full table.
 - **For planning, use the prior's derivatives.** The network's predictions are accurate, but its
   Jacobians are noisy; iLQR planned on them tracked worse than on the physics prior alone.
   The benchmark planner uses the model to predict and the prior to linearise.
+- **3D: stay inside the flight envelope.** The 3D model uses Euler angles, which are singular
+  at 90 degrees of pitch. It was trained on windows with tilt under 1 rad and body rates under
+  10 rad/s (a first model trained with crash states collapsed); far outside that, do not trust it.
 - **Constants are part of the model.** A different drone needs its own physics constants
   (`"physics"` in the config) and data from it; the safe-control-gym model is a separate
   training run, not this model transferred.
