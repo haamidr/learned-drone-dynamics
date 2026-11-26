@@ -26,7 +26,8 @@ retrained service. Planar (2D) quadrotor, in simulation.
 - **Prediction**: 0.6 cm position error 1 s ahead in 0-1 N of wind (1.1 cm with a heavier
   drone), against 48-96 cm for the physics prior in the same conditions
   ([model card](docs/model_card.md)).
-- **Engineering**: 139 tests; CI that trains, builds and checks the Docker image; ONNX serving
+- **Engineering**: 139 Python tests and 27 C++ unit tests (GoogleTest, run under
+  AddressSanitizer and UBSan in CI); CI that trains, builds and checks the Docker image; ONNX serving
   without torch; MLflow model registry; drift detection with automatic retraining;
   Prometheus, Alertmanager and Grafana; a DVC pipeline; a [model card](docs/model_card.md).
 
@@ -392,9 +393,22 @@ that did not leave the flight area; full table and notes in
   grown over 300 closed-loop steps). Tests check the C++ model, context encoder and whole plans
   against the Python reference (`src/ilqr.py`) to float precision; CI builds the module and
   runs them.
+- **C++ unit tests, no Python.** The planner is header only ([`ilqr_cpp/ilqr.hpp`](ilqr_cpp/ilqr.hpp);
+  the bindings are `ilqr.cpp`), and [`ilqr_cpp/tests/`](ilqr_cpp/tests/test_ilqr.cpp) tests it on
+  its own with GoogleTest, for both systems: Jacobians against finite differences (and the
+  hand-derived 2D one against AutoDiff), the box QPs against their KKT conditions on 500 random
+  problems each, hover as a fixed point of the dynamics and of the planner, iLQR never raising
+  the cost from one iteration to the next, the folded-context network against the plain one, the
+  history-feature layout, shape checks, and a 10 s receding-horizon loop on the physics model.
+  CI builds them with GCC (Release) and Clang (Debug, AddressSanitizer + UBSan), warnings as
+  errors.
 
 ```bash
 docker run --rm -v "$PWD:/work" -w /work/ilqr_cpp scg-bench python setup.py build_ext --inplace  # once
+
+# C++ unit tests (Eigen, CMake; GoogleTest from the system or downloaded)
+cmake -S ilqr_cpp -B ilqr_cpp/build/cmake -DCMAKE_BUILD_TYPE=Release
+cmake --build ilqr_cpp/build/cmake -j && ctest --test-dir ilqr_cpp/build/cmake --output-on-failure
 ```
 
 ## External benchmark in 3D: safe-control-gym 3D quadrotor
@@ -906,8 +920,10 @@ configuration with `amtool check-config`; `tests/test_alert_sink.py` tests the r
 
 `.github/workflows/ci.yml` runs on every push and pull request:
 
-1. **Unit tests**: `pytest` with CPU-only torch.
-2. **Docker**: validates the monitoring stack (`docker compose config`, `promtool check
+1. **Unit tests**: `pytest` with CPU-only torch, with the C++ module built (its tests must run, not skip).
+2. **C++ unit tests**: the planner's GoogleTest suite (`ilqr_cpp/tests/`), built with CMake twice:
+   GCC Release, and Clang Debug with AddressSanitizer and UndefinedBehaviorSanitizer; warnings are errors.
+3. **Docker**: validates the monitoring stack (`docker compose config`, `promtool check
    config` with the alert rules, `amtool check-config`), trains a small model (`configs/ci.json`, ~1 min), registers it as
    `@champion`, exports `@champion`, builds the image (printing its size), starts the
    container, checks that it serves with onnxruntime and has no torch, then checks the
@@ -915,7 +931,7 @@ configuration with `amtool check-config`; `tests/test_alert_sink.py` tests the r
    simulator, bad input is rejected), then 45 flights of `src.traffic` against it, which must
    calibrate the monitor and raise a drift alarm once the physics change. The monitor plot
    is uploaded as a build artifact.
-3. **Docs site**: `mkdocs build --strict` (fails on any broken link), uploaded as the
+4. **Docs site**: `mkdocs build --strict` (fails on any broken link), uploaded as the
    `docs-site` artifact.
 
 ## Docs site

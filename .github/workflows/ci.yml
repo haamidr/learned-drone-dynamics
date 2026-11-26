@@ -38,6 +38,33 @@ jobs:
           REQUIRE_ILQR_CPP: "1"  # the C++ tests must run here, not skip
         run: python -m pytest -q
 
+  cpp:
+    name: C++ planner unit tests (${{ matrix.name }})
+    runs-on: ubuntu-24.04  # pinned: ubuntu-latest moves to new releases
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: GCC, Release
+            cxx: g++
+            cmake_args: -DCMAKE_BUILD_TYPE=Release
+          - name: Clang, Debug, ASan + UBSan
+            cxx: clang++
+            cmake_args: -DCMAKE_BUILD_TYPE=Debug -DILQR_SANITIZE=ON
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Eigen, GoogleTest, CMake
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libeigen3-dev libgtest-dev cmake ninja-build
+      - name: Configure (warnings are errors)
+        run: cmake -S ilqr_cpp -B ilqr_cpp/build/cmake -G Ninja -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DILQR_WERROR=ON ${{ matrix.cmake_args }}
+      - name: Build
+        run: cmake --build ilqr_cpp/build/cmake
+      - name: Test
+        run: ctest --test-dir ilqr_cpp/build/cmake --output-on-failure
+
   docs:
     name: Docs site
     runs-on: ubuntu-24.04  # pinned: ubuntu-latest moves to new releases

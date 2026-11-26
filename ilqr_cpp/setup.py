@@ -14,7 +14,7 @@ if eigen is None:
 
 ext = Pybind11Extension(
     "ilqr_cpp._ilqr", ["ilqr.cpp"],  # run from this folder (pip does)
-    include_dirs=[eigen], cxx_std=17,
+    include_dirs=[eigen], cxx_std=17, depends=["ilqr.hpp"],
     extra_compile_args=[] if os.name == "nt" else ["-O3"],
 )
 setup(name="ilqr_cpp", version="0.1.0", packages=["ilqr_cpp"], package_dir={"ilqr_cpp": "."},
